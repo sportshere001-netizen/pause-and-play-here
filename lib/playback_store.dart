@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:path_provider/path_provider.dart';
 
 class ResumeEntry {
   final String path;
@@ -60,17 +61,33 @@ class PlaybackStore {
   };
 
   final Map<String, ResumeEntry> _entries = {};
+  File? _cachedHistoryFile;
 
-  File _getHistoryFile() {
-    final baseDir = Platform.environment['LOCALAPPDATA'] ??
-        Platform.environment['APPDATA'] ??
-        Platform.environment['HOME'] ??
-        Directory.systemTemp.path;
-    final dir = Directory('$baseDir${Platform.pathSeparator}PauseAndPlayHere');
-    if (!dir.existsSync()) {
-      dir.createSync(recursive: true);
+  /// Resolves a sandbox-safe persistent storage file across Windows, Android,
+  /// iOS, macOS, and Linux.
+  Future<File> _getHistoryFile() async {
+    if (_cachedHistoryFile != null) return _cachedHistoryFile!;
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      if (!supportDir.existsSync()) {
+        supportDir.createSync(recursive: true);
+      }
+      _cachedHistoryFile =
+          File('${supportDir.path}${Platform.pathSeparator}resume_history.json');
+      return _cachedHistoryFile!;
+    } catch (_) {
+      final baseDir = Platform.environment['LOCALAPPDATA'] ??
+          Platform.environment['APPDATA'] ??
+          Platform.environment['HOME'] ??
+          Directory.systemTemp.path;
+      final dir = Directory('$baseDir${Platform.pathSeparator}PauseAndPlayHere');
+      if (!dir.existsSync()) {
+        dir.createSync(recursive: true);
+      }
+      _cachedHistoryFile =
+          File('${dir.path}${Platform.pathSeparator}resume_history.json');
+      return _cachedHistoryFile!;
     }
-    return File('${dir.path}${Platform.pathSeparator}resume_history.json');
   }
 
   String _normalizeKey(String path) =>
@@ -78,7 +95,7 @@ class PlaybackStore {
 
   Future<void> load() async {
     try {
-      final file = _getHistoryFile();
+      final file = await _getHistoryFile();
       if (!file.existsSync()) return;
       final raw = await file.readAsString();
       final decoded = jsonDecode(raw);
@@ -100,7 +117,6 @@ class PlaybackStore {
 
   Future<void> _persist() async {
     try {
-      // Keep store compact (latest 120 videos)
       if (_entries.length > 120) {
         final sorted = _entries.entries.toList()
           ..sort((a, b) => b.value.updatedAtMs.compareTo(a.value.updatedAtMs));
@@ -108,11 +124,11 @@ class PlaybackStore {
           ..clear()
           ..addEntries(sorted.take(100));
       }
-      final file = _getHistoryFile();
+      final file = await _getHistoryFile();
       final payload = _entries.map((k, v) => MapEntry(k, v.toJson()));
       await file.writeAsString(jsonEncode(payload));
     } catch (_) {
-      // Non-fatal if storage is read-only
+      // Non-fatal if storage is temporarily unavailable
     }
   }
 
@@ -166,7 +182,8 @@ class PlaybackStore {
       final lower = e.path.toLowerCase();
       if (lower.startsWith('http://') ||
           lower.startsWith('https://') ||
-          lower.startsWith('rtsp://')) {
+          lower.startsWith('rtsp://') ||
+          lower.startsWith('content://')) {
         return true;
       }
       return File(e.path).existsSync();
@@ -176,12 +193,13 @@ class PlaybackStore {
   }
 
   /// Scans parent folder for sibling episodes/media and sorts naturally
-  /// (e.g., Ep 2 before Ep 10).
+  /// (e.g., Ep 2 before Ep 10). Falls back cleanly on mobile sandboxes.
   static List<String> scanSiblingMedia(String filePath) {
     final lower = filePath.toLowerCase();
     if (lower.startsWith('http://') ||
         lower.startsWith('https://') ||
-        lower.startsWith('rtsp://')) {
+        lower.startsWith('rtsp://') ||
+        lower.startsWith('content://')) {
       return [filePath];
     }
 
@@ -204,6 +222,7 @@ class PlaybackStore {
       siblings.sort(naturalCompare);
       return siblings;
     } catch (_) {
+      // Mobile/macOS sandboxes may restrict listing parent folders
       return [filePath];
     }
   }
@@ -249,11 +268,18 @@ class PlaybackStore {
     String mediaTitle,
   ) async {
     try {
-      final home = Platform.environment['USERPROFILE'] ??
-          Platform.environment['HOME'] ??
-          Directory.systemTemp.path;
-      final dir = Directory(
-          '$home${Platform.pathSeparator}Pictures${Platform.pathSeparator}Pause&PlayHere');
+      Directory dir;
+      if (Platform.isWindows || Platform.isLinux) {
+        final home = Platform.environment['USERPROFILE'] ??
+            Platform.environment['HOME'] ??
+            Directory.systemTemp.path;
+        dir = Directory(
+            '$home${Platform.pathSeparator}Pictures${Platform.pathSeparator}Pause&PlayHere');
+      } else {
+        // Android, iOS, and sandboxed macOS use app Documents directory safely
+        final docs = await getApplicationDocumentsDirectory();
+        dir = Directory('${docs.path}${Platform.pathSeparator}Snapshots');
+      }
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
       }

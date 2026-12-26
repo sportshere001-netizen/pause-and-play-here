@@ -17,6 +17,7 @@ String? _extractInitialMediaPath(List<String> args) {
     if (lower.startsWith('http://') ||
         lower.startsWith('https://') ||
         lower.startsWith('rtsp://') ||
+        lower.startsWith('content://') ||
         File(cleaned).existsSync()) {
       return cleaned;
     }
@@ -27,6 +28,9 @@ String? _extractInitialMediaPath(List<String> args) {
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  if (Platform.isAndroid || Platform.isIOS) {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
   final initialPath = _extractInitialMediaPath(args);
   runApp(PauseAndPlayApp(initialMediaPath: initialPath));
 }
@@ -47,9 +51,12 @@ class PauseAndPlayApp extends StatelessWidget {
         ),
         scaffoldBackgroundColor: Colors.black,
       ),
-      home: PlayerHomeScreen(initialMediaPath: initialMediaPath),
+      home: PlayerHomeScreen(initialMediaPath: initialPathOrNull(initialMediaPath)),
     );
   }
+
+  static String? initialPathOrNull(String? p) =>
+      (p == null || p.isEmpty) ? null : p;
 }
 
 // ==================== Custom Pause&PlayHere Vector Logo ====================
@@ -142,6 +149,10 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   final FocusNode _focusNode = FocusNode();
   final PlaybackStore _store = PlaybackStore();
 
+  bool get _isDesktop =>
+      Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+  bool get _isMobile => Platform.isAndroid || Platform.isIOS;
+
   // Decoupled ValueNotifiers prevent 60fps Video widget rebuilds on huge files
   final ValueNotifier<Duration> _positionNotifier =
       ValueNotifier<Duration>(Duration.zero);
@@ -178,7 +189,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Timer? _seekSessionResetTimer;
   DateTime _lastKeyRepeatSeek = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // Speed & Hold-to-Boost
+  // Speed & Hold-to-Boost (Keyboard + Touch Slide)
   double _normalSpeed = 1.0;
   double _boostSpeed = 2.0;
   bool _isSpeedBoostActive = false;
@@ -186,7 +197,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Timer? _holdKeyTimer;
   static const List<double> _boostSteps = [1.5, 2.0, 3.0, 4.0, 5.0];
 
-  // MX Gestures: Volume (0–200%) & Brightness overlay (0.2–1.0)
+  // Gestures: Volume (0–200%) & Brightness overlay (0.2–1.0)
   double _volume = 100.0;
   bool _isMuted = false;
   double _brightness = 1.0;
@@ -206,7 +217,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Timer? _gpuWatchdogTimer;
   int _lastDroppedFrames = 0;
 
-  // Classic VLC Features (A-B Loop, Sync Delays, GPU Color, Rotate, Sleep Timer)
+  // Classic Power Tools (A-B Loop, Sync Delays, GPU Color, Rotate, Sleep Timer)
   Duration? _loopA;
   Duration? _loopB;
   DateTime _lastAbLoopJump = DateTime.fromMillisecondsSinceEpoch(0);
@@ -302,7 +313,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       final delta = drops - _lastDroppedFrames;
       _lastDroppedFrames = drops;
 
-      // Auto-protect user's hardware if GPU struggles under heavy enhancer preset
       if (delta > 28 && mounted) {
         _videoEnhancer = VideoEnhancerMode.eco;
         await EnhancerEngine.applyVideoEnhancer(
@@ -347,7 +357,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
           _player.seek(resumeTarget);
           _positionNotifier.value = resumeTarget;
           _showHud(
-            'Resumed from ${_formatDuration(resumeTarget)}  (Shift+R to restart)',
+            'Resumed from ${_formatDuration(resumeTarget)}',
             icon: Icons.history,
           );
         }
@@ -357,7 +367,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _subs.add(_player.stream.position.listen((pos) {
       if (!mounted) return;
 
-      // A-B Loop check (checked immediately for accuracy)
       if (_loopA != null && _loopB != null && pos >= _loopB!) {
         final now = DateTime.now();
         if (now.difference(_lastAbLoopJump).inMilliseconds > 300) {
@@ -367,7 +376,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         }
       }
 
-      // Throttle UI slider updates to ~4Hz (250ms) so huge 4K/8K videos never stutter
       final now = DateTime.now();
       if (_seekDebounceTimer?.isActive != true &&
           now.difference(_lastUiTick).inMilliseconds >= 250) {
@@ -375,7 +383,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         _positionNotifier.value = pos;
       }
 
-      // Auto-save resume checkpoint every 5 seconds
       if (_hasMedia &&
           _isPlaying &&
           now.difference(_lastProgressSave).inSeconds >= 5) {
@@ -396,6 +403,9 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _saveCurrentProgress(force: true);
+      if (_isMobile && state == AppLifecycleState.paused && _isPlaying) {
+        _player.pause();
+      }
     }
   }
 
@@ -420,7 +430,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     super.dispose();
   }
 
-  // -------------------- Resume Persistence & Clean Exit --------------------
+  // -------------------- Resume Persistence & Desktop Clean Exit --------------------
 
   Future<void> _saveCurrentProgress({
     bool force = false,
@@ -444,7 +454,9 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     }
   }
 
+  /// Desktop-only clean quit (never invoked on iOS/Android per Apple HIG).
   Future<void> _closeAppCleanly() async {
+    if (!_isDesktop) return;
     await _saveCurrentProgress(force: true);
     if (_isFullscreen) {
       await defaultExitNativeFullscreen();
@@ -458,6 +470,9 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     await _saveCurrentProgress(force: true);
     await _resetSpeedState(resetNormalSpeed: true);
     await _player.stop();
+    if (_isMobile && _isFullscreen) {
+      await _setFullscreen(false);
+    }
     if (!mounted) return;
     setState(() {
       _hasMedia = false;
@@ -526,7 +541,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Future<void> _playNextEpisode() async {
     _cancelUpNext();
     if (!_hasNextEpisode) {
-      _showHud('Last item in folder', icon: Icons.skip_next);
+      _showHud('Last item in queue', icon: Icons.skip_next);
       return;
     }
     final nextPath = _playlistPaths[_currentPlaylistIndex + 1];
@@ -536,7 +551,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Future<void> _playPreviousEpisode() async {
     _cancelUpNext();
     if (!_hasPreviousEpisode) {
-      _showHud('First item in folder', icon: Icons.skip_previous);
+      _showHud('First item in queue', icon: Icons.skip_previous);
       return;
     }
     final prevPath = _playlistPaths[_currentPlaylistIndex - 1];
@@ -566,21 +581,41 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     }
   }
 
-  // -------------------- Fullscreen Engine --------------------
+  // -------------------- Cross-Platform Fullscreen Engine --------------------
 
   Future<void> _setFullscreen(bool enter) async {
     if (_isFullscreen == enter) return;
     setState(() => _isFullscreen = enter);
-    if (enter) {
-      await defaultEnterNativeFullscreen();
-      if (!mounted) return;
-      _showHud('Fullscreen ON  (Press F11 or Esc to exit)',
-          icon: Icons.fullscreen);
+
+    if (_isMobile) {
+      if (enter) {
+        await SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.immersiveSticky);
+        await SystemChrome.setPreferredOrientations([
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+        if (!mounted) return;
+        _showHud('Landscape Fullscreen ON', icon: Icons.fullscreen);
+      } else {
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+        await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+        if (!mounted) return;
+        _showHud('Fullscreen OFF', icon: Icons.fullscreen_exit);
+      }
     } else {
-      await defaultExitNativeFullscreen();
-      if (!mounted) return;
-      _showHud('Fullscreen OFF', icon: Icons.fullscreen_exit);
+      if (enter) {
+        await defaultEnterNativeFullscreen();
+        if (!mounted) return;
+        _showHud('Fullscreen ON  (Press F11 or Esc to exit)',
+            icon: Icons.fullscreen);
+      } else {
+        await defaultExitNativeFullscreen();
+        if (!mounted) return;
+        _showHud('Fullscreen OFF', icon: Icons.fullscreen_exit);
+      }
     }
+
     _bumpControlsVisibility();
     _focusNode.requestFocus();
   }
@@ -610,7 +645,10 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _hideControlsTimer?.cancel();
     if (!_showControls) setState(() => _showControls = true);
     _hideControlsTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted && _isPlaying && !_isSpeedBoostActive && _upNextCountdown == 0) {
+      if (mounted &&
+          _isPlaying &&
+          !_isSpeedBoostActive &&
+          _upNextCountdown == 0) {
         setState(() => _showControls = false);
       }
     });
@@ -688,9 +726,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     final typeGroup = XTypeGroup(
       label: 'All Audio & Video Media',
       extensions: PlaybackStore.supportedExtensions.toList(),
+      uniformTypeIdentifiers: const ['public.audiovisual-content', 'public.audio', 'public.movie', 'public.data'],
     );
     const anyGroup = XTypeGroup(label: 'All Files (*.*)');
-    final XFile? file = await openFile(acceptedTypeGroups: [typeGroup, anyGroup]);
+    final XFile? file = await openFile(
+      acceptedTypeGroups: Platform.isIOS ? [typeGroup] : [typeGroup, anyGroup],
+    );
     if (file == null) {
       _focusNode.requestFocus();
       return;
@@ -738,6 +779,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     const subGroup = XTypeGroup(
       label: 'Subtitle Files',
       extensions: ['srt', 'ass', 'ssa', 'vtt', 'sub'],
+      uniformTypeIdentifiers: ['public.text', 'public.data'],
     );
     final XFile? file = await openFile(acceptedTypeGroups: [subGroup]);
     if (file == null) return;
@@ -748,7 +790,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _showHud('Loaded subtitle: ${file.name}', icon: Icons.subtitles);
   }
 
-  // -------------------- Speed Boost & Stepping --------------------
+  // -------------------- Speed Boost (Keyboard + Mobile Touch Slide) --------------------
 
   Future<void> _startSpeedBoost() async {
     if (!_hasMedia || _isLocked) return;
@@ -757,10 +799,35 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     await _player.setRate(_boostSpeed);
     if (!_isPlaying) await _player.play();
     _showHud(
-      '${_boostSpeed.toStringAsFixed(1)}x  (Press Right Arrow for 3x+)',
+      _isMobile
+          ? '2.0x  (Slide right for 3x → 5x)'
+          : '2.0x  (Press Right Arrow for 3x+)',
       icon: Icons.fast_forward,
       persistent: true,
     );
+  }
+
+  Future<void> _updateTouchSlideSpeed(double dxFromOrigin) async {
+    if (!_isSpeedBoostActive) return;
+    double target = 2.0;
+    if (dxFromOrigin < -45) {
+      target = 1.5;
+    } else if (dxFromOrigin >= 150) {
+      target = 5.0;
+    } else if (dxFromOrigin >= 100) {
+      target = 4.0;
+    } else if (dxFromOrigin >= 45) {
+      target = 3.0;
+    }
+    if (target != _boostSpeed) {
+      _boostSpeed = target;
+      await _player.setRate(_boostSpeed);
+      _showHud(
+        '${_boostSpeed.toStringAsFixed(1)}x Speed Boost',
+        icon: Icons.fast_forward,
+        persistent: true,
+      );
+    }
   }
 
   Future<void> _stepBoostSpeed(int direction) async {
@@ -784,7 +851,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _showHud('${_normalSpeed.toStringAsFixed(2)}x Normal', icon: Icons.speed);
   }
 
-  // -------------------- Zero-Lag Seeking, Frame Step & VLC Controls --------------------
+  // -------------------- Zero-Lag Seeking, Frame Step & Power Controls --------------------
 
   void _seekRelative(int seconds) {
     final duration = _durationNotifier.value;
@@ -850,8 +917,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     }
     final savedPath = await PlaybackStore.saveScreenshot(bytes, _currentTitle);
     if (savedPath != null) {
-      _showHud('Saved snapshot to Pictures\\Pause&PlayHere',
-          icon: Icons.camera_alt);
+      _showHud(
+        _isMobile
+            ? 'Snapshot saved to App Documents/Snapshots'
+            : 'Saved snapshot to Pictures/Pause&PlayHere',
+        icon: Icons.camera_alt,
+      );
     } else {
       _showHud('Could not save screenshot', icon: Icons.error_outline);
     }
@@ -869,7 +940,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
 
   void _setLoopPointB() {
     if (!_hasMedia || _loopA == null) {
-      _showHud('Set Point A first ([)', icon: Icons.repeat);
+      _showHud('Set Point A first', icon: Icons.repeat);
       return;
     }
     final pos = _positionNotifier.value;
@@ -960,7 +1031,10 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     final platform = _player.platform;
     _hwDecodeEnabled = !_hwDecodeEnabled;
     if (platform is NativePlayer) {
-      await platform.setProperty('hwdec', _hwDecodeEnabled ? 'auto-copy' : 'no');
+      await platform.setProperty(
+        'hwdec',
+        _hwDecodeEnabled ? EnhancerEngine.preferredHwdecMode() : 'no',
+      );
     }
     if (mounted) setState(() {});
     _showHud(
@@ -1021,7 +1095,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     final key = event.logicalKey;
     final shiftDown = HardwareKeyboard.instance.isShiftPressed;
 
-    // Shift+S = Screenshot, Shift+R = Restart from 0:00
     if (event is KeyDownEvent && shiftDown) {
       if (key == LogicalKeyboardKey.keyS && _hasMedia && !_isLocked) {
         _takeScreenshot();
@@ -1035,7 +1108,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       }
     }
 
-    // Hold Spacebar or S for 2.0x boost; short tap Space = Pause/Play
     if (key == LogicalKeyboardKey.space ||
         (key == LogicalKeyboardKey.keyS && !shiftDown)) {
       if (event is KeyDownEvent && !_isHoldKeyDown) {
@@ -1210,14 +1282,14 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          'Folder Queue (${_playlistPaths.length} items)',
+                          'Queue (${_playlistPaths.length} items)',
                           style: const TextStyle(
                               fontSize: 17, fontWeight: FontWeight.bold),
                         ),
                       ),
                       Row(
                         children: [
-                          const Text('Auto-Play Next',
+                          const Text('Auto-Play',
                               style: TextStyle(fontSize: 12.5)),
                           Switch(
                             value: _autoPlayNext,
@@ -1294,20 +1366,21 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   children: [
                     Icon(Icons.auto_awesome, color: Color(0xFF00D4B8)),
                     SizedBox(width: 8),
-                    Text(
-                      'Video & Audio Enhancer (Hardware-Safe)',
-                      style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    Expanded(
+                      child: Text(
+                        'Video & Audio Enhancer',
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'GPU-native scaling up to 4K/8K/16K displays with automatic frame-drop protection.',
+                  'Hardware-safe GPU scaling with automatic frame-drop protection.',
                   style: TextStyle(fontSize: 12, color: Colors.white60),
                 ),
                 const Divider(height: 22),
-
                 const Text('Video Upscaler & Clarity Mode',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 const SizedBox(height: 6),
@@ -1336,7 +1409,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     ],
                   ),
                 ),
-
                 const Divider(height: 22),
                 const Text('Studio Audio Enhancer',
                     style: TextStyle(fontWeight: FontWeight.w600)),
@@ -1367,13 +1439,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     ],
                   ),
                 ),
-
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Hi-Res DAC Resampling'),
                   subtitle: Text(_passthroughEnabled
                       ? 'Disabled while HDMI Passthrough is ON'
-                      : 'Uses open-source SOXR resampler if DAC supports it'),
+                      : 'Open-source SOXR resampler'),
                   trailing: DropdownButton<AudioSampleRateMode>(
                     value: _sampleRateMode,
                     items: AudioSampleRateMode.values
@@ -1393,7 +1464,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                           },
                   ),
                 ),
-
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerRight,
@@ -1441,14 +1511,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   children: [
                     Icon(Icons.build_circle_outlined, color: Color(0xFF00D4B8)),
                     SizedBox(width: 8),
-                    Text('Playback Tools (VLC Suite)',
+                    Text('Playback Power Tools',
                         style: TextStyle(
                             fontSize: 18, fontWeight: FontWeight.bold)),
                   ],
                 ),
                 const Divider(height: 20),
-
-                // Quick actions row
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -1459,7 +1527,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         _takeScreenshot();
                       },
                       icon: const Icon(Icons.camera_alt, size: 18),
-                      label: const Text('Snapshot (Shift+S)'),
+                      label: const Text('Snapshot'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () async {
@@ -1475,23 +1543,21 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         _openMediaInspectorDialog();
                       },
                       icon: const Icon(Icons.info_outline, size: 18),
-                      label: const Text('Media Info (I)'),
+                      label: const Text('Media Info'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => _stepSingleFrame(-1),
                       icon: const Icon(Icons.skip_previous, size: 18),
-                      label: const Text('Frame -1 (,)'),
+                      label: const Text('Frame -1'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => _stepSingleFrame(1),
                       icon: const Icon(Icons.skip_next, size: 18),
-                      label: const Text('Frame +1 (.)'),
+                      label: const Text('Frame +1'),
                     ),
                   ],
                 ),
-
                 const Divider(height: 22),
-                // A-B Loop
                 const Text('A-B Segment Loop',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 const SizedBox(height: 8),
@@ -1504,7 +1570,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         setModalState(() {});
                       },
                       child: Text(_loopA == null
-                          ? 'Set A ([)'
+                          ? 'Set A'
                           : 'A: ${_formatDuration(_loopA!)}'),
                     ),
                     FilledButton.tonal(
@@ -1513,7 +1579,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         setModalState(() {});
                       },
                       child: Text(_loopB == null
-                          ? 'Set B (])'
+                          ? 'Set B'
                           : 'B: ${_formatDuration(_loopB!)}'),
                     ),
                     TextButton(
@@ -1521,18 +1587,16 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         _clearAbLoop();
                         setModalState(() {});
                       },
-                      child: const Text('Clear (\\)'),
+                      child: const Text('Clear'),
                     ),
                   ],
                 ),
-
                 const Divider(height: 22),
-                // Audio & Subtitle Sync Delay
                 const Text('Audio & Subtitle Sync Adjustment',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 Row(
                   children: [
-                    const SizedBox(width: 90, child: Text('Audio Sync:')),
+                    const SizedBox(width: 84, child: Text('Audio:')),
                     IconButton(
                       icon: const Icon(Icons.remove_circle_outline),
                       onPressed: () async {
@@ -1577,7 +1641,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                 ),
                 Row(
                   children: [
-                    const SizedBox(width: 90, child: Text('Sub Sync:')),
+                    const SizedBox(width: 84, child: Text('Subtitle:')),
                     IconButton(
                       icon: const Icon(Icons.remove_circle_outline),
                       onPressed: () async {
@@ -1620,9 +1684,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     ),
                   ],
                 ),
-
                 const Divider(height: 22),
-                // Sleep Timer
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.bedtime_outlined,
@@ -1647,9 +1709,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     },
                   ),
                 ),
-
                 const Divider(height: 20),
-                // GPU Color Controls
                 const Text('GPU Color Tuner (Zero CPU Load)',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 _colorSlider(
@@ -1738,28 +1798,30 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
           children: [
             Icon(Icons.analytics_outlined, color: Color(0xFF00D4B8)),
             SizedBox(width: 8),
-            Text('Media & Hardware Inspector'),
+            Expanded(child: Text('Media & Hardware Inspector')),
           ],
         ),
         content: SizedBox(
           width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _statRow('File', _currentTitle),
-              _statRow('Video Codec', stats.videoCodec),
-              _statRow('Resolution', stats.resolution),
-              _statRow('Frame Rate', stats.fps),
-              _statRow('Video Bitrate', stats.videoBitrate),
-              _statRow('Active Decoder', stats.hwdec),
-              _statRow('Dropped Frames', stats.droppedFrames),
-              const Divider(),
-              _statRow('Audio Codec', stats.audioCodec),
-              _statRow('Channels / Rate',
-                  '${stats.audioChannels}  •  ${stats.sampleRate}'),
-              _statRow('Video Enhancer', _videoEnhancer.label),
-              _statRow('Audio Enhancer', _audioEnhancer.label),
-            ],
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _statRow('File', _currentTitle),
+                _statRow('Video Codec', stats.videoCodec),
+                _statRow('Resolution', stats.resolution),
+                _statRow('Frame Rate', stats.fps),
+                _statRow('Video Bitrate', stats.videoBitrate),
+                _statRow('Active Decoder', stats.hwdec),
+                _statRow('Dropped Frames', stats.droppedFrames),
+                const Divider(),
+                _statRow('Audio Codec', stats.audioCodec),
+                _statRow('Channels / Rate',
+                    '${stats.audioChannels}  •  ${stats.sampleRate}'),
+                _statRow('Video Enhancer', _videoEnhancer.label),
+                _statRow('Audio Enhancer', _audioEnhancer.label),
+              ],
+            ),
           ),
         ),
         actions: [
@@ -1779,7 +1841,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 120,
+            width: 115,
             child: Text(label,
                 style: const TextStyle(color: Colors.white60, fontSize: 13)),
           ),
@@ -1800,29 +1862,31 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     final current = _player.state.track.audio;
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => ListView(
-        shrinkWrap: true,
-        padding: const EdgeInsets.all(16),
-        children: [
-          const Text('Audio Tracks',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-          const Divider(),
-          for (final t in tracks)
-            ListTile(
-              leading: Icon(
-                t.id == current.id
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off,
-                color: const Color(0xFF00D4B8),
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Text('Audio Tracks',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const Divider(),
+            for (final t in tracks)
+              ListTile(
+                leading: Icon(
+                  t.id == current.id
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                  color: const Color(0xFF00D4B8),
+                ),
+                title: Text(t.title ?? t.language ?? 'Track ${t.id}'),
+                subtitle: Text('${t.codec ?? ''} ${t.channels ?? ''}'),
+                onTap: () {
+                  _player.setAudioTrack(t);
+                  Navigator.pop(ctx);
+                },
               ),
-              title: Text(t.title ?? t.language ?? 'Track ${t.id}'),
-              subtitle: Text('${t.codec ?? ''} ${t.channels ?? ''}'),
-              onTap: () {
-                _player.setAudioTrack(t);
-                Navigator.pop(ctx);
-              },
-            ),
-        ],
+          ],
+        ),
       ),
     ).then((_) => _focusNode.requestFocus());
   }
@@ -1832,46 +1896,49 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     final current = _player.state.track.subtitle;
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => ListView(
-        shrinkWrap: true,
-        padding: const EdgeInsets.all(16),
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Subtitles',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-              TextButton.icon(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _loadExternalSubtitle();
-                },
-                icon: const Icon(Icons.folder_open),
-                label: const Text('Load .srt / .ass'),
-              ),
-            ],
-          ),
-          const Divider(),
-          for (final t in tracks)
-            ListTile(
-              leading: Icon(
-                t.id == current.id
-                    ? Icons.check_circle
-                    : Icons.circle_outlined,
-                color: const Color(0xFF00D4B8),
-              ),
-              title: Text(t.title ?? t.language ?? 'Subtitle ${t.id}'),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await _player.setSubtitleTrack(t);
-                if (_hasMedia) {
-                  await _player.seek(_positionNotifier.value);
-                }
-                _showHud('Subtitle: ${t.title ?? t.language ?? t.id}',
-                    icon: Icons.subtitles);
-              },
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('Subtitles',
+                    style:
+                        TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                TextButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _loadExternalSubtitle();
+                  },
+                  icon: const Icon(Icons.folder_open),
+                  label: const Text('Load .srt / .ass'),
+                ),
+              ],
             ),
-        ],
+            const Divider(),
+            for (final t in tracks)
+              ListTile(
+                leading: Icon(
+                  t.id == current.id
+                      ? Icons.check_circle
+                      : Icons.circle_outlined,
+                  color: const Color(0xFF00D4B8),
+                ),
+                title: Text(t.title ?? t.language ?? 'Subtitle ${t.id}'),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await _player.setSubtitleTrack(t);
+                  if (_hasMedia) {
+                    await _player.seek(_positionNotifier.value);
+                  }
+                  _showHud('Subtitle: ${t.title ?? t.language ?? t.id}',
+                      icon: Icons.subtitles);
+                },
+              ),
+          ],
+        ),
       ),
     ).then((_) => _focusNode.requestFocus());
   }
@@ -1880,68 +1947,73 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     showModalBottomSheet<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.all(16),
-          children: [
-            const Text('Pause&PlayHere Engine Settings',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-            const Divider(),
-            SwitchListTile(
-              title: const Text('Auto-Play Next Episode in Folder'),
-              subtitle: const Text('Plays next video after 3s countdown'),
-              value: _autoPlayNext,
-              onChanged: (v) {
-                setState(() => _autoPlayNext = v);
-                setModalState(() {});
-              },
-            ),
-            SwitchListTile(
-              title: const Text('Fast Keyframe Seek (Zero-Lag 4K/8K)'),
-              subtitle: const Text('Snaps instantly on +10s / -10s skips'),
-              value: _fastSeekEnabled,
-              onChanged: (_) async {
-                await _toggleFastSeek();
-                if (ctx.mounted) setModalState(() {});
-              },
-            ),
-            SwitchListTile(
-              title: const Text('GPU Hardware Acceleration (HW+ Safe)'),
-              subtitle: const Text('D3D11 auto-copy prevents 4K/8K glitches'),
-              value: _hwDecodeEnabled,
-              onChanged: (_) async {
-                await _toggleHardwareDecode();
-                if (ctx.mounted) setModalState(() {});
-              },
-            ),
-            SwitchListTile(
-              title: const Text('HDMI Bitstream Passthrough'),
-              subtitle:
-                  const Text('Send raw bitstream audio to compatible AVR'),
-              value: _passthroughEnabled,
-              onChanged: (_) async {
-                await _togglePassthrough();
-                if (ctx.mounted) setModalState(() {});
-              },
-            ),
-            ListTile(
-              title: const Text('Normal Playback Speed'),
-              trailing: DropdownButton<double>(
-                value: _normalSpeed,
-                items: const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-                    .map((s) => DropdownMenuItem(value: s, child: Text('${s}x')))
-                    .toList(),
-                onChanged: (val) async {
-                  if (val != null) {
-                    _normalSpeed = val;
-                    await _player.setRate(val);
-                    if (mounted) setState(() {});
-                    if (ctx.mounted) setModalState(() {});
-                  }
+        builder: (ctx, setModalState) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.all(16),
+            children: [
+              const Text('Pause&PlayHere Engine Settings',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const Divider(),
+              SwitchListTile(
+                title: const Text('Auto-Play Next Episode'),
+                subtitle: const Text('Plays next video after 3s countdown'),
+                value: _autoPlayNext,
+                onChanged: (v) {
+                  setState(() => _autoPlayNext = v);
+                  setModalState(() {});
                 },
               ),
-            ),
-          ],
+              SwitchListTile(
+                title: const Text('Fast Keyframe Seek (Zero-Lag 4K/8K)'),
+                subtitle: const Text('Snaps instantly on +10s / -10s skips'),
+                value: _fastSeekEnabled,
+                onChanged: (_) async {
+                  await _toggleFastSeek();
+                  if (ctx.mounted) setModalState(() {});
+                },
+              ),
+              SwitchListTile(
+                title: const Text('GPU Hardware Acceleration (HW+ Safe)'),
+                subtitle: Text(
+                    'Active backend: ${EnhancerEngine.preferredHwdecMode()}'),
+                value: _hwDecodeEnabled,
+                onChanged: (_) async {
+                  await _toggleHardwareDecode();
+                  if (ctx.mounted) setModalState(() {});
+                },
+              ),
+              if (_isDesktop)
+                SwitchListTile(
+                  title: const Text('HDMI Bitstream Passthrough'),
+                  subtitle: const Text(
+                      'Send raw bitstream audio to compatible AVR'),
+                  value: _passthroughEnabled,
+                  onChanged: (_) async {
+                    await _togglePassthrough();
+                    if (ctx.mounted) setModalState(() {});
+                  },
+                ),
+              ListTile(
+                title: const Text('Normal Playback Speed'),
+                trailing: DropdownButton<double>(
+                  value: _normalSpeed,
+                  items: const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+                      .map((s) =>
+                          DropdownMenuItem(value: s, child: Text('${s}x')))
+                      .toList(),
+                  onChanged: (val) async {
+                    if (val != null) {
+                      _normalSpeed = val;
+                      await _player.setRate(val);
+                      if (mounted) setState(() {});
+                      if (ctx.mounted) setModalState(() {});
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     ).then((_) => _focusNode.requestFocus());
@@ -1969,11 +2041,11 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text('Pause&PlayHere v1.1 Guide',
+                            Text('Pause&PlayHere v1.2 Guide',
                                 style: TextStyle(
                                     fontSize: 19, fontWeight: FontWeight.bold)),
                             Text(
-                              'Resume playback, enhancer, auto-play, VLC tools & legal notices',
+                              'Cross-platform controls, enhancer, queue & legal notices',
                               style: TextStyle(
                                   fontSize: 12, color: Colors.white60),
                             ),
@@ -1995,8 +2067,8 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   tabs: [
                     Tab(icon: Icon(Icons.fast_forward), text: 'Speed & Queue'),
                     Tab(icon: Icon(Icons.keyboard), text: 'Shortcuts'),
-                    Tab(icon: Icon(Icons.auto_awesome), text: 'Enhancer & VLC'),
-                    Tab(icon: Icon(Icons.gavel_rounded), text: 'Engine & Legal'),
+                    Tab(icon: Icon(Icons.auto_awesome), text: 'Enhancer'),
+                    Tab(icon: Icon(Icons.gavel_rounded), text: 'Legal'),
                   ],
                 ),
                 Expanded(
@@ -2006,52 +2078,43 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         padding: const EdgeInsets.all(20),
                         children: [
                           _guideCard(
-                            icon: Icons.history,
-                            title: 'Automatic Resume & Continue Watching',
-                            body:
-                                'Pause&PlayHere remembers your exact stopping point offline and resumes automatically next time. Press Shift+R anytime to restart from 00:00.',
-                          ),
-                          _guideCard(
                             icon: Icons.bolt,
                             title: 'Hold-to-Boost (2x → 3x → 4x → 5x)',
                             body:
-                                'Hold Spacebar, S, or Left Click for 2.0x speed. While holding, tap Right Arrow to jump to 3x–5x, or Left Arrow to step down. Release to return to 1.0x.',
+                                'Desktop: Hold Spacebar, S, or Left Click for 2x and tap Right Arrow for 3x–5x.\n'
+                                'Mobile / Touch: Long-press anywhere for 2x, then slide your finger right while holding to step up to 3x → 4x → 5x.',
                           ),
                           _guideCard(
-                            icon: Icons.skip_next,
-                            title: 'Auto-Play Next Episode & Natural Sorting',
+                            icon: Icons.history,
+                            title: 'Offline Resume & Continue Watching',
                             body:
-                                'Opening any episode scans the folder automatically (Ep 2 before Ep 10). Use N / P (or Next/Previous buttons) to switch episodes, or let Auto-Play Next start after 3 seconds.',
+                                'Automatically saves your stopping point inside private app storage and resumes cleanly next time.',
+                          ),
+                          _guideCard(
+                            icon: Icons.touch_app,
+                            title: 'Touch & Desktop Gestures',
+                            body:
+                                'Drag left half vertically for brightness, right half for 200% volume boost, double-tap left/right to seek ±10s, or lock controls.',
                           ),
                         ],
                       ),
                       ListView(
                         padding: const EdgeInsets.all(20),
                         children: [
-                          _shortcutRow('F or F11 / Esc',
-                              'Fullscreen On / Off (Top-right X closes app)'),
+                          _shortcutRow('F or F11 / Esc', 'Toggle Fullscreen'),
                           _shortcutRow('Space (Tap / Hold)',
                               'Pause-Play / Hold for 2x–5x Boost'),
                           _shortcutRow('→ / ←',
                               'Zero-Lag Skip ±10s (or Step Speed if holding)'),
-                          _shortcutRow(
-                              'N / P (PgDn/PgUp)', 'Next / Previous Video in Folder'),
-                          _shortcutRow('E', 'Open Video & Audio Enhancer'),
-                          _shortcutRow('T',
-                              'Open VLC Tools (A-B Loop, Sync, Sleep, Color)'),
-                          _shortcutRow(
-                              'Shift + S', 'Save Instant PNG Snapshot to Pictures'),
-                          _shortcutRow('Shift + R', 'Restart Video from 00:00'),
-                          _shortcutRow(
-                              'R', 'Rotate Video (0° → 90° → 180° → 270°)'),
-                          _shortcutRow(
-                              '[ / ] / \\', 'Set A-B Loop Start / End / Clear'),
-                          _shortcutRow('. / ,', 'Step Forward / Backward 1 Frame'),
-                          _shortcutRow('I',
-                              'Open Media Codec & Dropped-Frame Inspector'),
+                          _shortcutRow('N / P', 'Next / Previous Video'),
+                          _shortcutRow('E / T', 'Enhancer / Power Tools'),
+                          _shortcutRow('Shift + S', 'Save PNG Snapshot'),
+                          _shortcutRow('Shift + R / R', 'Restart / Rotate 90°'),
+                          _shortcutRow('[ / ] / \\', 'A-B Loop Start / End / Clear'),
+                          _shortcutRow('. / ,', 'Step Forward / Back 1 Frame'),
+                          _shortcutRow('I', 'Codec & Dropped-Frame Inspector'),
                           _shortcutRow('↑ / ↓ / M', 'Volume (0%–200%) / Mute'),
-                          _shortcutRow(
-                              'A / H / L / G', 'Aspect / HW+ / Lock / User Guide'),
+                          _shortcutRow('A / H / L / G', 'Aspect / HW+ / Lock / Guide'),
                         ],
                       ),
                       ListView(
@@ -2059,21 +2122,15 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         children: [
                           _guideCard(
                             icon: Icons.auto_awesome,
-                            title: 'GPU Video Enhancer (Up to 8K–16K Displays)',
+                            title: 'GPU Video Enhancer (Auto-Safe)',
                             body:
-                                'Press E to choose Eco Safe, Crisp HD+, Cinema 4K/8K, or Master 8K–16K GPU shaders. An automatic safety watchdog drops back to Eco Safe if frame drops spike, protecting your PC.',
+                                'Choose Eco Safe, Crisp HD+, Cinema 4K/8K, or Master 8K–16K GPU shaders. An automatic safety watchdog returns to Eco Safe if frame drops spike.',
                           ),
                           _guideCard(
                             icon: Icons.graphic_eq,
-                            title: 'Clean Studio Audio & Hi-Res Resampling',
+                            title: 'Clean Studio Audio & SOXR Resampling',
                             body:
-                                'Choose Pure Direct, Studio Clean & Voice, Cinema Spatial & Bass, or Night Mode—with anti-clipping limiters and optional 96 kHz / 192 kHz SOXR resampling.',
-                          ),
-                          _guideCard(
-                            icon: Icons.touch_app,
-                            title: 'MX Gestures',
-                            body:
-                                'Drag left half vertically for brightness, right half for 200% volume, double-click left/right to seek ±10s, or press L to lock controls.',
+                                'Pick Pure Direct, Studio Clean & Voice, Cinema Spatial & Bass, or Night Mode with anti-clipping protection.',
                           ),
                         ],
                       ),
@@ -2084,7 +2141,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                             icon: Icons.verified_user,
                             title: '100% Open-Source & Global Legal Safety',
                             body:
-                                'Pause&PlayHere is free, offline-first open-source software (MIT License). It dynamically links FFmpeg (LGPLv3) and libmpv (LGPLv2.1+) with zero telemetry, zero ads, and zero kernel drivers.',
+                                'Pause&PlayHere is free, offline-first open-source software (MIT License). It dynamically links FFmpeg (LGPLv3) and libmpv (LGPLv2.1+) with zero ads, zero tracking, and zero personal data collection.',
                           ),
                           Align(
                             alignment: Alignment.centerLeft,
@@ -2093,13 +2150,13 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                                 showLicensePage(
                                   context: ctx,
                                   applicationName: 'Pause&PlayHere',
-                                  applicationVersion: '1.1.0',
+                                  applicationVersion: '1.2.0',
                                   applicationIcon: const Padding(
                                     padding: EdgeInsets.all(8),
                                     child: PausePlayHereLogo(size: 48),
                                   ),
                                   applicationLegalese:
-                                      'Open-Source Media Player (MIT License).\n'
+                                      'Open-Source Cross-Platform Media Player (MIT License).\n'
                                       'Uses FFmpeg (LGPLv3) and libmpv (LGPLv2.1+) dynamically linked.',
                                 );
                               },
@@ -2173,8 +2230,8 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       child: Row(
         children: [
           Container(
-            width: 165,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            width: 145,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
             decoration: BoxDecoration(
               color: const Color.fromRGBO(0, 212, 184, 0.14),
               borderRadius: BorderRadius.circular(8),
@@ -2218,7 +2275,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         24,
         0,
         24,
-        (_hasMedia && _showControls && !_isLocked) ? 118 : 28,
+        (_hasMedia && _showControls && !_isLocked) ? 124 : 32,
       ),
     );
 
@@ -2282,6 +2339,9 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                       _seekRelative(isRight ? 10 : -10);
                     },
                     onLongPressStart: (_) => _startSpeedBoost(),
+                    onLongPressMoveUpdate: (details) {
+                      _updateTouchSlideSpeed(details.localOffsetFromOrigin.dx);
+                    },
                     onLongPressEnd: (_) => _endSpeedBoost(),
                     onVerticalDragUpdate: (details) {
                       if (_isLocked) return;
@@ -2317,90 +2377,97 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                 ),
 
               if (_hudMessage != null)
-                Positioned(
-                  top: 74,
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 18, vertical: 10),
-                      decoration: BoxDecoration(
-                        color: const Color.fromRGBO(0, 0, 0, 0.82),
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: const Color(0xFF00D4B8)),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (_hudIcon != null) ...[
-                            Icon(_hudIcon,
-                                color: const Color(0xFF00D4B8), size: 20),
-                            const SizedBox(width: 8),
-                          ],
-                          Text(
-                            _hudMessage!,
-                            style: const TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white,
+                SafeArea(
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 66),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: const Color.fromRGBO(0, 0, 0, 0.82),
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(color: const Color(0xFF00D4B8)),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_hudIcon != null) ...[
+                              Icon(_hudIcon,
+                                  color: const Color(0xFF00D4B8), size: 20),
+                              const SizedBox(width: 8),
+                            ],
+                            Flexible(
+                              child: Text(
+                                _hudMessage!,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white,
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
 
-              // Up Next Auto-Play Countdown Card
               if (_upNextCountdown > 0 && _hasNextEpisode)
-                Positioned(
-                  right: 24,
-                  bottom: 118,
-                  child: Container(
-                    width: 340,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: const Color.fromRGBO(18, 24, 32, 0.94),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: const Color(0xFF00D4B8)),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Up Next in ${_upNextCountdown}s',
-                          style: const TextStyle(
-                            color: Color(0xFF00E5C3),
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                          ),
+                SafeArea(
+                  child: Align(
+                    alignment: Alignment.bottomRight,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 118),
+                      child: Container(
+                        width: 310,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color.fromRGBO(18, 24, 32, 0.94),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFF00D4B8)),
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _nextEpisodeName,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 14),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            TextButton(
-                              onPressed: _cancelUpNext,
-                              child: const Text('Cancel'),
+                            Text(
+                              'Up Next in ${_upNextCountdown}s',
+                              style: const TextStyle(
+                                color: Color(0xFF00E5C3),
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13,
+                              ),
                             ),
-                            const SizedBox(width: 8),
-                            FilledButton.icon(
-                              onPressed: _playNextEpisode,
-                              icon: const Icon(Icons.skip_next, size: 18),
-                              label: const Text('Play Now'),
+                            const SizedBox(height: 4),
+                            Text(
+                              _nextEpisodeName,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 14),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                TextButton(
+                                  onPressed: _cancelUpNext,
+                                  child: const Text('Cancel'),
+                                ),
+                                const SizedBox(width: 8),
+                                FilledButton.icon(
+                                  onPressed: _playNextEpisode,
+                                  icon: const Icon(Icons.skip_next, size: 18),
+                                  label: const Text('Play Now'),
+                                ),
+                              ],
                             ),
                           ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -2414,466 +2481,553 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   }
 
   Widget _buildWelcomeView() {
-    return Stack(
-      children: [
-        // Top-right Fullscreen & Close controls (always reachable in Fullscreen)
-        Positioned(
-          top: 12,
-          right: 16,
-          child: Row(
-            children: [
-              IconButton(
-                tooltip: _isFullscreen
-                    ? 'Exit Fullscreen (F11)'
-                    : 'Fullscreen (F11)',
-                icon: Icon(
-                  _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
-                  color: Colors.white70,
-                ),
-                onPressed: () => _setFullscreen(!_isFullscreen),
-              ),
-              if (_isFullscreen)
+    return SafeArea(
+      child: Stack(
+        children: [
+          Positioned(
+            top: 8,
+            right: 12,
+            child: Row(
+              children: [
                 IconButton(
-                  tooltip: 'Close Pause&PlayHere',
-                  icon: const Icon(Icons.close, color: Colors.redAccent),
-                  onPressed: _closeAppCleanly,
+                  tooltip: _isFullscreen
+                      ? 'Exit Fullscreen'
+                      : 'Fullscreen',
+                  icon: Icon(
+                    _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+                    color: Colors.white70,
+                  ),
+                  onPressed: () => _setFullscreen(!_isFullscreen),
                 ),
-            ],
+                if (_isDesktop && _isFullscreen)
+                  IconButton(
+                    tooltip: 'Close Pause&PlayHere',
+                    icon: const Icon(Icons.close, color: Colors.redAccent),
+                    onPressed: _closeAppCleanly,
+                  ),
+              ],
+            ),
           ),
-        ),
-        Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(28),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const PausePlayHereLogo(size: 82),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'Pause&PlayHere',
-                    style: TextStyle(fontSize: 34, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'Open-source All-in-One Media Player • v1.1 (libmpv + FFmpeg)',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white70, fontSize: 14.5),
-                  ),
-                  const SizedBox(height: 24),
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 12,
-                    alignment: WrapAlignment.center,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: _openLocalFile,
-                        icon: const Icon(Icons.folder_open),
-                        label: const Text('Open File (O)'),
+          Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const PausePlayHereLogo(size: 80),
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Pause&PlayHere',
+                      style:
+                          TextStyle(fontSize: 32, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Open-Source Cross-Platform Media Player • v1.2',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white70, fontSize: 14),
+                    ),
+                    const SizedBox(height: 22),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _openLocalFile,
+                          icon: const Icon(Icons.folder_open),
+                          label: const Text('Open File'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _openNetworkUrlDialog,
+                          icon: const Icon(Icons.wifi_tethering),
+                          label: const Text('Open Stream'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _openEnhancerSheet,
+                          icon: const Icon(Icons.auto_awesome),
+                          label: const Text('Enhancer'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _openUserGuideDialog,
+                          icon: const Icon(Icons.menu_book_rounded),
+                          label: const Text('Guide'),
+                        ),
+                      ],
+                    ),
+                    if (_recentEntries.isNotEmpty) ...[
+                      const SizedBox(height: 24),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'Continue Watching',
+                          style: TextStyle(
+                            color: Colors.tealAccent.shade200,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 15,
+                          ),
+                        ),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: _openNetworkUrlDialog,
-                        icon: const Icon(Icons.wifi_tethering),
-                        label: const Text('Open Stream (U)'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _openEnhancerSheet,
-                        icon: const Icon(Icons.auto_awesome),
-                        label: const Text('Enhancer (E)'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _openUserGuideDialog,
-                        icon: const Icon(Icons.menu_book_rounded),
-                        label: const Text('Guide (G)'),
-                      ),
+                      const SizedBox(height: 10),
+                      for (final entry in _recentEntries)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          decoration: BoxDecoration(
+                            color: const Color.fromRGBO(255, 255, 255, 0.06),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: const Color.fromRGBO(255, 255, 255, 0.08),
+                            ),
+                          ),
+                          child: ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.play_circle_outline,
+                                color: Color(0xFF00D4B8)),
+                            title: Text(
+                              entry.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const SizedBox(height: 4),
+                                LinearProgressIndicator(
+                                  value: entry.progress,
+                                  minHeight: 3,
+                                  backgroundColor: Colors.white12,
+                                  color: const Color(0xFF00D4B8),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  'Stopped at ${_formatDuration(Duration(milliseconds: entry.positionMs))} / ${_formatDuration(Duration(milliseconds: entry.durationMs))}',
+                                  style: const TextStyle(
+                                      fontSize: 11.5, color: Colors.white60),
+                                ),
+                              ],
+                            ),
+                            trailing: IconButton(
+                              tooltip: 'Remove',
+                              icon: const Icon(Icons.close,
+                                  size: 16, color: Colors.white54),
+                              onPressed: () async {
+                                await _store.removeEntry(entry.path);
+                                if (mounted) {
+                                  setState(() => _recentEntries =
+                                      _store.getRecentEntries());
+                                }
+                              },
+                            ),
+                            onTap: () => _openMediaPath(entry.path,
+                                displayName: entry.title),
+                          ),
+                        ),
                     ],
-                  ),
-                  if (_recentEntries.isNotEmpty) ...[
-                    const SizedBox(height: 26),
-                    Align(
-                      alignment: Alignment.centerLeft,
+                    const SizedBox(height: 18),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color.fromRGBO(255, 255, 255, 0.05),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
                       child: Text(
-                        'Continue Watching',
-                        style: TextStyle(
-                          color: Colors.tealAccent.shade200,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 15,
-                        ),
+                        _isMobile
+                            ? 'Touch Controls:\n'
+                                '• Long-press = 2x Speed  |  Hold & slide right = 3x → 4x → 5x\n'
+                                '• Drag Left = Brightness  |  Drag Right = Volume (200%)\n'
+                                '• Double-tap Left / Right = Skip ±10s'
+                            : 'Quick Controls:\n'
+                                '• F / F11 = Fullscreen (with Top-Right Close X)  |  N / P = Next / Prev\n'
+                                '• Hold Spacebar / S / Click = 2x Speed  |  Hold + Right Arrow = 3x → 5x\n'
+                                '• E = Video/Audio Enhancer  |  T = Power Tools (A-B Loop, Sync, Sleep)',
+                        style:
+                            const TextStyle(color: Colors.white70, height: 1.55),
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    for (final entry in _recentEntries)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        decoration: BoxDecoration(
-                          color: const Color.fromRGBO(255, 255, 255, 0.06),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: const Color.fromRGBO(255, 255, 255, 0.08),
-                          ),
-                        ),
-                        child: ListTile(
-                          dense: true,
-                          leading: const Icon(Icons.play_circle_outline,
-                              color: Color(0xFF00D4B8)),
-                          title: Text(
-                            entry.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const SizedBox(height: 4),
-                              LinearProgressIndicator(
-                                value: entry.progress,
-                                minHeight: 3,
-                                backgroundColor: Colors.white12,
-                                color: const Color(0xFF00D4B8),
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                'Stopped at ${_formatDuration(Duration(milliseconds: entry.positionMs))} / ${_formatDuration(Duration(milliseconds: entry.durationMs))}',
-                                style: const TextStyle(
-                                    fontSize: 11.5, color: Colors.white60),
-                              ),
-                            ],
-                          ),
-                          trailing: IconButton(
-                            tooltip: 'Remove from Continue Watching',
-                            icon: const Icon(Icons.close,
-                                size: 16, color: Colors.white54),
-                            onPressed: () async {
-                              await _store.removeEntry(entry.path);
-                              if (mounted) {
-                                setState(() =>
-                                    _recentEntries = _store.getRecentEntries());
-                              }
-                            },
-                          ),
-                          onTap: () => _openMediaPath(entry.path,
-                              displayName: entry.title),
-                        ),
-                      ),
                   ],
-                  const SizedBox(height: 20),
-                  Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: const Color.fromRGBO(255, 255, 255, 0.05),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Text(
-                      'Quick Controls:\n'
-                      '• F / F11 = Fullscreen (with Top-Right Close X)  |  N / P = Next / Prev Episode\n'
-                      '• Hold Spacebar / S / Click = 2x Speed  |  Hold + Right Arrow = 3x → 4x → 5x\n'
-                      '• E = Video/Audio Enhancer  |  T = VLC Tools (A-B Loop, Sync, Sleep, Snapshot)',
-                      style: TextStyle(color: Colors.white70, height: 1.55),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
   Widget _buildOverlayControls() {
     if (_isLocked) {
-      return Positioned(
-        top: 20,
-        left: 20,
-        child: FloatingActionButton.small(
-          onPressed: () => setState(() => _isLocked = false),
-          backgroundColor: Colors.black87,
-          child: const Icon(Icons.lock, color: Color(0xFF00D4B8)),
+      return SafeArea(
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: FloatingActionButton.small(
+              onPressed: () => setState(() => _isLocked = false),
+              backgroundColor: Colors.black87,
+              child: const Icon(Icons.lock, color: Color(0xFF00D4B8)),
+            ),
+          ),
         ),
       );
     }
 
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        // Top Bar — Full access in both Windowed & Fullscreen (including Close X)
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Colors.black87, Colors.transparent],
-            ),
-          ),
-          child: Row(
-            children: [
-              IconButton(
-                tooltip: 'Back to Home',
-                icon: const Icon(Icons.home_outlined),
-                onPressed: _returnToHomeScreen,
+    final isCompact = MediaQuery.sizeOf(context).width < 720;
+
+    return SafeArea(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          // Top Bar — Responsive across Mobile & Desktop
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Colors.black87, Colors.transparent],
               ),
-              const PausePlayHereLogo(size: 26),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _currentTitle,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 14.5, fontWeight: FontWeight.w600),
-                    ),
-                    if (_playlistPaths.length > 1 ||
-                        _videoEnhancer != VideoEnhancerMode.eco ||
-                        _loopB != null)
+            ),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'Back to Home',
+                  icon: const Icon(Icons.home_outlined),
+                  onPressed: _returnToHomeScreen,
+                ),
+                if (!isCompact) ...[
+                  const PausePlayHereLogo(size: 26),
+                  const SizedBox(width: 10),
+                ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
                       Text(
-                        [
-                          if (_playlistPaths.length > 1)
-                            'Ep ${_currentPlaylistIndex + 1}/${_playlistPaths.length}',
-                          if (_videoEnhancer != VideoEnhancerMode.eco)
-                            _videoEnhancer.label,
-                          if (_audioEnhancer != AudioEnhancerMode.direct)
-                            _audioEnhancer.label,
-                          if (_loopB != null) 'A-B Loop ON',
-                          if (_sleepTimerLabel != 'Off')
-                            'Sleep: $_sleepTimerLabel',
-                        ].join('  •  '),
+                        _currentTitle,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                            fontSize: 11, color: Color(0xFF00E5C3)),
+                            fontSize: 14, fontWeight: FontWeight.w600),
                       ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: 'Open File (O)',
-                icon: const Icon(Icons.folder_open),
-                onPressed: _openLocalFile,
-              ),
-              IconButton(
-                tooltip: 'Open Stream URL (U)',
-                icon: const Icon(Icons.link),
-                onPressed: _openNetworkUrlDialog,
-              ),
-              IconButton(
-                tooltip: 'Folder Queue & Auto-Play',
-                icon: const Icon(Icons.playlist_play),
-                onPressed: _openPlaylistSheet,
-              ),
-              IconButton(
-                tooltip: 'Video & Audio Enhancer (E)',
-                icon: Icon(
-                  Icons.auto_awesome,
-                  color: _videoEnhancer != VideoEnhancerMode.eco ||
-                          _audioEnhancer != AudioEnhancerMode.direct
-                      ? const Color(0xFF00E5C3)
-                      : Colors.white,
-                ),
-                onPressed: _openEnhancerSheet,
-              ),
-              IconButton(
-                tooltip: 'VLC Tools: A-B Loop, Sync, Color, Snapshot, Sleep (T)',
-                icon: const Icon(Icons.build_circle_outlined),
-                onPressed: _openVlcToolsSheet,
-              ),
-              IconButton(
-                tooltip: 'Audio Tracks',
-                icon: const Icon(Icons.audiotrack),
-                onPressed: _openAudioTracksSheet,
-              ),
-              IconButton(
-                tooltip: 'Subtitles',
-                icon: const Icon(Icons.subtitles),
-                onPressed: _openSubtitleTracksSheet,
-              ),
-              IconButton(
-                tooltip: 'Engine Settings',
-                icon: const Icon(Icons.tune),
-                onPressed: _openSettingsSheet,
-              ),
-              IconButton(
-                tooltip: 'User Guide (G / F1)',
-                icon: const Icon(Icons.help_outline_rounded,
-                    color: Color(0xFF00D4B8)),
-                onPressed: _openUserGuideDialog,
-              ),
-              if (_isFullscreen) ...[
-                const SizedBox(width: 4),
-                Container(width: 1, height: 22, color: Colors.white24),
-                const SizedBox(width: 4),
-                IconButton(
-                  tooltip: 'Exit Fullscreen (F11 / Esc)',
-                  icon: const Icon(Icons.fullscreen_exit),
-                  onPressed: () => _setFullscreen(false),
-                ),
-                IconButton(
-                  tooltip: 'Save & Close App',
-                  style: IconButton.styleFrom(
-                    hoverColor: const Color.fromRGBO(229, 57, 53, 0.85),
-                  ),
-                  icon: const Icon(Icons.close, color: Colors.white),
-                  onPressed: _closeAppCleanly,
-                ),
-              ],
-            ],
-          ),
-        ),
-
-        // Bottom Bar — ValueListenableBuilder isolates slider updates from Video surface
-        Container(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.bottomCenter,
-              end: Alignment.topCenter,
-              colors: [Colors.black87, Colors.transparent],
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ValueListenableBuilder<Duration>(
-                valueListenable: _durationNotifier,
-                builder: (_, duration, _) {
-                  final maxMs = duration.inMilliseconds > 0
-                      ? duration.inMilliseconds.toDouble()
-                      : 1.0;
-                  return ValueListenableBuilder<Duration>(
-                    valueListenable: _positionNotifier,
-                    builder: (_, position, _) {
-                      final curMs =
-                          position.inMilliseconds.toDouble().clamp(0.0, maxMs);
-                      return Row(
-                        children: [
-                          Text(_formatDuration(position),
-                              style: const TextStyle(fontSize: 12)),
-                          Expanded(
-                            child: Slider(
-                              value: curMs,
-                              min: 0,
-                              max: maxMs,
-                              activeColor: const Color(0xFF00D4B8),
-                              onChanged: (val) {
-                                final target =
-                                    Duration(milliseconds: val.round());
-                                _positionNotifier.value = target;
-                                _player.seek(target);
-                              },
-                            ),
-                          ),
-                          Text(_formatDuration(duration),
-                              style: const TextStyle(fontSize: 12)),
-                        ],
-                      );
-                    },
-                  );
-                },
-              ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Lock Screen (L)',
-                        icon: const Icon(Icons.lock_open),
-                        onPressed: () => setState(() => _isLocked = true),
-                      ),
-                      TextButton(
-                        onPressed: _toggleHardwareDecode,
-                        child: Text(
-                          _hwDecodeEnabled ? 'HW+' : 'SW',
+                      if (_playlistPaths.length > 1 ||
+                          _videoEnhancer != VideoEnhancerMode.eco ||
+                          _loopB != null)
+                        Text(
+                          [
+                            if (_playlistPaths.length > 1)
+                              'Ep ${_currentPlaylistIndex + 1}/${_playlistPaths.length}',
+                            if (_videoEnhancer != VideoEnhancerMode.eco)
+                              _videoEnhancer.label,
+                            if (_audioEnhancer != AudioEnhancerMode.direct)
+                              _audioEnhancer.label,
+                            if (_loopB != null) 'A-B Loop',
+                            if (_sleepTimerLabel != 'Off')
+                              'Sleep: $_sleepTimerLabel',
+                          ].join(' • '),
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            color: Color(0xFF00D4B8),
-                            fontWeight: FontWeight.bold,
-                          ),
+                              fontSize: 11, color: Color(0xFF00E5C3)),
                         ),
-                      ),
-                      IconButton(
-                        tooltip: 'Take Snapshot (Shift+S)',
-                        icon: const Icon(Icons.camera_alt_outlined, size: 20),
-                        onPressed: _takeScreenshot,
-                      ),
                     ],
                   ),
-                  Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Previous Video (P)',
-                        icon: Icon(
-                          Icons.skip_previous_rounded,
-                          size: 30,
-                          color: _hasPreviousEpisode
-                              ? Colors.white
-                              : Colors.white30,
-                        ),
-                        onPressed:
-                            _hasPreviousEpisode ? _playPreviousEpisode : null,
-                      ),
-                      IconButton(
-                        tooltip: '-10s (Left Arrow)',
-                        icon: const Icon(Icons.replay_10, size: 28),
-                        onPressed: () => _seekRelative(-10),
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        icon: Icon(
-                          _isPlaying
-                              ? Icons.pause_circle_filled
-                              : Icons.play_circle_filled,
-                          size: 46,
-                          color: const Color(0xFF00D4B8),
-                        ),
-                        onPressed: () => _player.playOrPause(),
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        tooltip: '+10s (Right Arrow)',
-                        icon: const Icon(Icons.forward_10, size: 28),
-                        onPressed: () => _seekRelative(10),
-                      ),
-                      IconButton(
-                        tooltip: 'Next Video (N)',
-                        icon: Icon(
-                          Icons.skip_next_rounded,
-                          size: 30,
-                          color:
-                              _hasNextEpisode ? Colors.white : Colors.white30,
-                        ),
-                        onPressed: _hasNextEpisode ? _playNextEpisode : null,
-                      ),
+                ),
+                if (isCompact) ...[
+                  IconButton(
+                    tooltip: 'Subtitles',
+                    icon: const Icon(Icons.subtitles),
+                    onPressed: _openSubtitleTracksSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'Enhancer',
+                    icon: Icon(
+                      Icons.auto_awesome,
+                      color: _videoEnhancer != VideoEnhancerMode.eco ||
+                              _audioEnhancer != AudioEnhancerMode.direct
+                          ? const Color(0xFF00E5C3)
+                          : Colors.white,
+                    ),
+                    onPressed: _openEnhancerSheet,
+                  ),
+                  PopupMenuButton<String>(
+                    icon: const Icon(Icons.more_vert),
+                    onSelected: (choice) {
+                      switch (choice) {
+                        case 'file':
+                          _openLocalFile();
+                        case 'url':
+                          _openNetworkUrlDialog();
+                        case 'queue':
+                          _openPlaylistSheet();
+                        case 'tools':
+                          _openVlcToolsSheet();
+                        case 'audio':
+                          _openAudioTracksSheet();
+                        case 'settings':
+                          _openSettingsSheet();
+                        case 'guide':
+                          _openUserGuideDialog();
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'file', child: Text('Open File')),
+                      PopupMenuItem(
+                          value: 'url', child: Text('Open Stream URL')),
+                      PopupMenuItem(
+                          value: 'queue', child: Text('Queue & Auto-Play')),
+                      PopupMenuItem(
+                          value: 'tools', child: Text('Power Tools')),
+                      PopupMenuItem(
+                          value: 'audio', child: Text('Audio Tracks')),
+                      PopupMenuItem(
+                          value: 'settings', child: Text('Engine Settings')),
+                      PopupMenuItem(
+                          value: 'guide', child: Text('User Guide & Legal')),
                     ],
                   ),
-                  Row(
-                    children: [
-                      Text('${_volume.round()}%',
-                          style: const TextStyle(fontSize: 12)),
-                      IconButton(
-                        tooltip: 'Aspect Ratio (A)',
-                        icon: const Icon(Icons.aspect_ratio),
-                        onPressed: _cycleAspectRatio,
-                      ),
-                      IconButton(
-                        tooltip: _isFullscreen
-                            ? 'Exit Fullscreen (F11 / Esc)'
-                            : 'Fullscreen (F / F11)',
-                        icon: Icon(_isFullscreen
-                            ? Icons.fullscreen_exit
-                            : Icons.fullscreen),
-                        onPressed: () => _setFullscreen(!_isFullscreen),
-                      ),
-                    ],
+                ] else ...[
+                  IconButton(
+                    tooltip: 'Open File (O)',
+                    icon: const Icon(Icons.folder_open),
+                    onPressed: _openLocalFile,
+                  ),
+                  IconButton(
+                    tooltip: 'Open Stream URL (U)',
+                    icon: const Icon(Icons.link),
+                    onPressed: _openNetworkUrlDialog,
+                  ),
+                  IconButton(
+                    tooltip: 'Folder Queue & Auto-Play',
+                    icon: const Icon(Icons.playlist_play),
+                    onPressed: _openPlaylistSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'Video & Audio Enhancer (E)',
+                    icon: Icon(
+                      Icons.auto_awesome,
+                      color: _videoEnhancer != VideoEnhancerMode.eco ||
+                              _audioEnhancer != AudioEnhancerMode.direct
+                          ? const Color(0xFF00E5C3)
+                          : Colors.white,
+                    ),
+                    onPressed: _openEnhancerSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'Power Tools (T)',
+                    icon: const Icon(Icons.build_circle_outlined),
+                    onPressed: _openVlcToolsSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'Audio Tracks',
+                    icon: const Icon(Icons.audiotrack),
+                    onPressed: _openAudioTracksSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'Subtitles',
+                    icon: const Icon(Icons.subtitles),
+                    onPressed: _openSubtitleTracksSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'Engine Settings',
+                    icon: const Icon(Icons.tune),
+                    onPressed: _openSettingsSheet,
+                  ),
+                  IconButton(
+                    tooltip: 'User Guide (G / F1)',
+                    icon: const Icon(Icons.help_outline_rounded,
+                        color: Color(0xFF00D4B8)),
+                    onPressed: _openUserGuideDialog,
                   ),
                 ],
-              ),
-            ],
+                if (_isDesktop && _isFullscreen) ...[
+                  const SizedBox(width: 4),
+                  Container(width: 1, height: 22, color: Colors.white24),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: 'Exit Fullscreen (F11 / Esc)',
+                    icon: const Icon(Icons.fullscreen_exit),
+                    onPressed: () => _setFullscreen(false),
+                  ),
+                  IconButton(
+                    tooltip: 'Save & Close App',
+                    style: IconButton.styleFrom(
+                      hoverColor: const Color.fromRGBO(229, 57, 53, 0.85),
+                    ),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    onPressed: _closeAppCleanly,
+                  ),
+                ],
+              ],
+            ),
           ),
-        ),
-      ],
+
+          // Bottom Bar
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.bottomCenter,
+                end: Alignment.topCenter,
+                colors: [Colors.black87, Colors.transparent],
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ValueListenableBuilder<Duration>(
+                  valueListenable: _durationNotifier,
+                  builder: (_, duration, _) {
+                    final maxMs = duration.inMilliseconds > 0
+                        ? duration.inMilliseconds.toDouble()
+                        : 1.0;
+                    return ValueListenableBuilder<Duration>(
+                      valueListenable: _positionNotifier,
+                      builder: (_, position, _) {
+                        final curMs = position.inMilliseconds
+                            .toDouble()
+                            .clamp(0.0, maxMs);
+                        return Row(
+                          children: [
+                            Text(_formatDuration(position),
+                                style: const TextStyle(fontSize: 12)),
+                            Expanded(
+                              child: Slider(
+                                value: curMs,
+                                min: 0,
+                                max: maxMs,
+                                activeColor: const Color(0xFF00D4B8),
+                                onChanged: (val) {
+                                  final target =
+                                      Duration(milliseconds: val.round());
+                                  _positionNotifier.value = target;
+                                  _player.seek(target);
+                                },
+                              ),
+                            ),
+                            Text(_formatDuration(duration),
+                                style: const TextStyle(fontSize: 12)),
+                          ],
+                        );
+                      },
+                    );
+                  },
+                ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Lock Screen (L)',
+                          icon: const Icon(Icons.lock_open, size: 22),
+                          onPressed: () => setState(() => _isLocked = true),
+                        ),
+                        if (!isCompact) ...[
+                          TextButton(
+                            onPressed: _toggleHardwareDecode,
+                            child: Text(
+                              _hwDecodeEnabled ? 'HW+' : 'SW',
+                              style: const TextStyle(
+                                color: Color(0xFF00D4B8),
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Take Snapshot (Shift+S)',
+                            icon:
+                                const Icon(Icons.camera_alt_outlined, size: 20),
+                            onPressed: _takeScreenshot,
+                          ),
+                        ],
+                      ],
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_playlistPaths.length > 1 || !isCompact)
+                          IconButton(
+                            tooltip: 'Previous Video (P)',
+                            icon: Icon(
+                              Icons.skip_previous_rounded,
+                              size: 28,
+                              color: _hasPreviousEpisode
+                                  ? Colors.white
+                                  : Colors.white30,
+                            ),
+                            onPressed: _hasPreviousEpisode
+                                ? _playPreviousEpisode
+                                : null,
+                          ),
+                        IconButton(
+                          tooltip: '-10s',
+                          icon: const Icon(Icons.replay_10, size: 26),
+                          onPressed: () => _seekRelative(-10),
+                        ),
+                        IconButton(
+                          icon: Icon(
+                            _isPlaying
+                                ? Icons.pause_circle_filled
+                                : Icons.play_circle_filled,
+                            size: 44,
+                            color: const Color(0xFF00D4B8),
+                          ),
+                          onPressed: () => _player.playOrPause(),
+                        ),
+                        IconButton(
+                          tooltip: '+10s',
+                          icon: const Icon(Icons.forward_10, size: 26),
+                          onPressed: () => _seekRelative(10),
+                        ),
+                        if (_playlistPaths.length > 1 || !isCompact)
+                          IconButton(
+                            tooltip: 'Next Video (N)',
+                            icon: Icon(
+                              Icons.skip_next_rounded,
+                              size: 28,
+                              color: _hasNextEpisode
+                                  ? Colors.white
+                                  : Colors.white30,
+                            ),
+                            onPressed:
+                                _hasNextEpisode ? _playNextEpisode : null,
+                          ),
+                      ],
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (!isCompact)
+                          Text('${_volume.round()}%',
+                              style: const TextStyle(fontSize: 12)),
+                        IconButton(
+                          tooltip: 'Aspect Ratio (A)',
+                          icon: const Icon(Icons.aspect_ratio, size: 22),
+                          onPressed: _cycleAspectRatio,
+                        ),
+                        IconButton(
+                          tooltip: _isFullscreen
+                              ? 'Exit Fullscreen'
+                              : 'Fullscreen',
+                          icon: Icon(
+                            _isFullscreen
+                                ? Icons.fullscreen_exit
+                                : Icons.fullscreen,
+                            size: 24,
+                          ),
+                          onPressed: () => _setFullscreen(!_isFullscreen),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

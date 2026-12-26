@@ -1,13 +1,14 @@
+import 'dart:io';
 import 'package:media_kit/media_kit.dart';
 
 enum VideoEnhancerMode {
   eco(
     'Eco Safe (Off)',
-    'Original picture, lowest GPU/CPU load & heat',
+    'Original picture, lowest GPU/CPU load & battery use',
   ),
   crispHd(
     'Crisp HD+',
-    'Spline36 GPU scaling + debanding + subtle clarity (safe for all PCs)',
+    'Spline36 GPU scaling + debanding + subtle clarity (safe for all devices)',
   ),
   ultra4k8k(
     'Cinema 4K / 8K Ultra',
@@ -81,8 +82,17 @@ class MediaStats {
 }
 
 class EnhancerEngine {
-  /// Configures libmpv for maximum stability on huge 4K/8K files with zero glitches
-  /// and safe RAM/CPU ceilings.
+  static bool get isMobile => Platform.isAndroid || Platform.isIOS;
+
+  /// Returns the most glitch-free GPU decoder flag for each OS.
+  static String preferredHwdecMode() {
+    if (Platform.isAndroid) return 'mediacodec-copy';
+    if (Platform.isIOS || Platform.isMacOS) return 'videotoolbox-copy';
+    return 'auto-copy';
+  }
+
+  /// Configures libmpv for maximum stability across Desktop & Mobile with safe
+  /// memory ceilings and glitch-free hardware decoding.
   static Future<void> applyStabilityBaseline(
     NativePlayer player, {
     required bool hwDecodeEnabled,
@@ -92,23 +102,22 @@ class EnhancerEngine {
     await _safeSet(player, 'audio-pitch-correction', 'yes');
     await _safeSet(player, 'reset-on-next-file', 'speed');
 
-    // Glitch-free hardware decoding: auto-copy uses GPU decode while keeping
-    // ANGLE/D3D11 textures stable and enabling screenshots without black frames.
-    await _safeSet(player, 'hwdec', hwDecodeEnabled ? 'auto-copy' : 'no');
+    await _safeSet(
+        player, 'hwdec', hwDecodeEnabled ? preferredHwdecMode() : 'no');
 
-    // Never enable vd-lavc-fast (skipping loop filter causes glitches on huge HEVC/AV1)
     await _safeSet(player, 'vd-lavc-fast', 'no');
     await _safeSet(player, 'vd-lavc-threads', '0');
 
-    // Safe RAM caching & smooth frame pacing under heavy bitrate spikes
+    // Keep RAM buffer lighter on phones/tablets so Android/iOS never OOM-kill the app
     await _safeSet(player, 'cache', 'yes');
-    await _safeSet(player, 'demuxer-max-bytes', '120MiB');
-    await _safeSet(player, 'demuxer-max-back-bytes', '40MiB');
-    await _safeSet(player, 'demuxer-readahead-secs', '15');
+    await _safeSet(
+        player, 'demuxer-max-bytes', isMobile ? '48MiB' : '120MiB');
+    await _safeSet(
+        player, 'demuxer-max-back-bytes', isMobile ? '16MiB' : '40MiB');
+    await _safeSet(player, 'demuxer-readahead-secs', isMobile ? '8' : '15');
     await _safeSet(player, 'video-sync', 'audio');
     await _safeSet(player, 'framedrop', 'vo');
 
-    // Fast keyframe seek + instant MKV subtitle preroll
     await _safeSet(player, 'hr-seek', fastSeekEnabled ? 'no' : 'yes');
     await _safeSet(player, 'demuxer-mkv-subtitle-preroll', 'yes');
     await _safeSet(player, 'demuxer-mkv-subtitle-preroll-secs', '5');
@@ -116,7 +125,6 @@ class EnhancerEngine {
     await _safeSet(player, 'sub-auto', 'fuzzy');
   }
 
-  /// Applies GPU-native upscaling, debanding, and sharpening up to native 4K/8K/16K displays.
   static Future<void> applyVideoEnhancer(
     NativePlayer player,
     VideoEnhancerMode mode, {
@@ -220,14 +228,16 @@ class EnhancerEngine {
     required AudioSampleRateMode sampleRate,
     required bool passthroughEnabled,
   }) async {
-    if (passthroughEnabled) {
+    if (!isMobile && passthroughEnabled) {
       await _safeSet(player, 'af', '');
       await _safeSet(player, 'audio-samplerate', '0');
       await _safeSet(player, 'audio-spdif', 'ac3,eac3,dts-hd,truehd');
       return;
     }
 
-    await _safeSet(player, 'audio-spdif', '');
+    if (!isMobile) {
+      await _safeSet(player, 'audio-spdif', '');
+    }
 
     String af = '';
     switch (mode) {
@@ -305,7 +315,7 @@ class EnhancerEngine {
     try {
       await player.setProperty(key, value);
     } catch (_) {
-      // Skip unsupported property safely on older devices
+      // Skip unsupported property safely
     }
   }
 
