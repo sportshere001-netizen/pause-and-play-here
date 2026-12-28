@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
+import 'security_validator.dart';
+
 class ResumeEntry {
   final String path;
   final String title;
@@ -34,7 +36,14 @@ class ResumeEntry {
     final pos = map['positionMs'];
     final dur = map['durationMs'];
     final upd = map['updatedAtMs'];
-    if (path is! String || title is! String || pos is! int || dur is! int) {
+    if (path is! String ||
+        title is! String ||
+        pos is! int ||
+        dur is! int ||
+        pos < 0 ||
+        dur < 0 ||
+        path.length > SecurityValidator.maxPathLength ||
+        title.length > 512) {
       return null;
     }
     return ResumeEntry(
@@ -97,11 +106,17 @@ class PlaybackStore {
     try {
       final file = await _getHistoryFile();
       if (!file.existsSync()) return;
+
+      // Fail-closed DoS protection: ignore oversized/corrupted history files.
+      final stat = await file.stat();
+      if (stat.size > SecurityValidator.maxHistoryBytes) return;
+
       final raw = await file.readAsString();
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return;
       _entries.clear();
       for (final entry in decoded.entries) {
+        if (_entries.length >= 120) break;
         if (entry.value is Map<String, dynamic>) {
           final parsed =
               ResumeEntry.fromJson(entry.value as Map<String, dynamic>);
@@ -111,7 +126,7 @@ class PlaybackStore {
         }
       }
     } catch (_) {
-      // Ignore corrupt cache safely
+      // Ignore corrupt cache safely without exposing internal details
     }
   }
 
@@ -183,6 +198,7 @@ class PlaybackStore {
       if (lower.startsWith('http://') ||
           lower.startsWith('https://') ||
           lower.startsWith('rtsp://') ||
+          lower.startsWith('rtsps://') ||
           lower.startsWith('content://')) {
         return true;
       }
@@ -193,12 +209,13 @@ class PlaybackStore {
   }
 
   /// Scans parent folder for sibling episodes/media and sorts naturally
-  /// (e.g., Ep 2 before Ep 10). Falls back cleanly on mobile sandboxes.
+  /// (e.g., Ep 2 before Ep 10). Never follows symlinks to prevent traversal loops.
   static List<String> scanSiblingMedia(String filePath) {
     final lower = filePath.toLowerCase();
     if (lower.startsWith('http://') ||
         lower.startsWith('https://') ||
         lower.startsWith('rtsp://') ||
+        lower.startsWith('rtsps://') ||
         lower.startsWith('content://')) {
       return [filePath];
     }
@@ -222,7 +239,6 @@ class PlaybackStore {
       siblings.sort(naturalCompare);
       return siblings;
     } catch (_) {
-      // Mobile/macOS sandboxes may restrict listing parent folders
       return [filePath];
     }
   }
@@ -276,25 +292,21 @@ class PlaybackStore {
         dir = Directory(
             '$home${Platform.pathSeparator}Pictures${Platform.pathSeparator}Pause&PlayHere');
       } else {
-        // Android, iOS, and sandboxed macOS use app Documents directory safely
         final docs = await getApplicationDocumentsDirectory();
         dir = Directory('${docs.path}${Platform.pathSeparator}Snapshots');
       }
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
       }
-      final safeBase = mediaTitle
-          .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')
-          .replaceAll(RegExp(r'_+'), '_');
-      final trimmed =
-          safeBase.length > 28 ? safeBase.substring(0, 28) : safeBase;
-      final now = DateTime.now();
-      final stamp =
-          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_'
-          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
-      final file = File(
-          '${dir.path}${Platform.pathSeparator}Snap_${trimmed}_$stamp.png');
-      await file.writeAsBytes(pngBytes);
+
+      final file = SecurityValidator.buildSafeSnapshotFile(
+        baseDir: dir,
+        mediaTitle: mediaTitle,
+        timestamp: DateTime.now(),
+      );
+      if (file == null) return null;
+
+      await file.writeAsBytes(pngBytes, flush: true);
       return file.path;
     } catch (_) {
       return null;

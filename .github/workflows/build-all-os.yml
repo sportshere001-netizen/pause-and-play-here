@@ -1,83 +1,232 @@
-name: Build Pause&PlayHere (All Platforms)
+name: Build & Auto-Release Pause&PlayHere (All Platforms)
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag to publish to GitHub Releases (e.g. v1.2.1). Leave blank to build artifacts only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  android:
+  verify:
+    name: Quality & Security Gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  android:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
       - run: flutter pub get
       - run: flutter build apk --release --split-per-abi
-      - uses: actions/upload-artifact@v4
+      - name: Stage Android APKs
+        run: |
+          mkdir -p staged
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk staged/PauseAndPlayHere-android-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk staged/PauseAndPlayHere-android-armeabi-v7a.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pause-and-play-android-apks
-          path: build/app/outputs/flutter-apk/*.apk
+          name: release-android
+          path: staged/*.apk
+          if-no-files-found: error
 
   windows:
+    needs: verify
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
       - run: flutter pub get
       - run: flutter build windows --release
-      - uses: actions/upload-artifact@v4
+      - name: Archive Windows x64 Portable Build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staged | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath staged/PauseAndPlayHere-windows-x64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pause-and-play-windows-x64
-          path: build/windows/x64/runner/Release/
+          name: release-windows
+          path: staged/PauseAndPlayHere-windows-x64.zip
+          if-no-files-found: error
 
   linux:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libmpv-dev mpv ninja-build pkg-config libgtk-3-dev clang cmake
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libmpv-dev mpv ninja-build pkg-config libgtk-3-dev clang cmake zip
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
       - run: flutter pub get
       - run: flutter build linux --release
-      - uses: actions/upload-artifact@v4
+      - name: Archive Linux x64 Build
+        run: |
+          mkdir -p staged
+          (cd build/linux/x64/release/bundle && zip -r "$GITHUB_WORKSPACE/staged/PauseAndPlayHere-linux-x64.zip" .)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pause-and-play-linux-x64
-          path: build/linux/x64/release/bundle/
+          name: release-linux
+          path: staged/PauseAndPlayHere-linux-x64.zip
+          if-no-files-found: error
 
   macos:
+    needs: verify
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
       - run: flutter pub get
       - run: flutter build macos --release
-      - uses: actions/upload-artifact@v4
+      - name: Archive macOS App Bundle
+        run: |
+          mkdir -p staged
+          (cd build/macos/Build/Products/Release && zip -r -y "$GITHUB_WORKSPACE/staged/PauseAndPlayHere-macos.zip" *.app)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pause-and-play-macos-app
-          path: build/macos/Build/Products/Release/
+          name: release-macos
+          path: staged/PauseAndPlayHere-macos.zip
+          if-no-files-found: error
 
   ios-unsigned:
+    needs: verify
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
       - run: flutter pub get
       - run: flutter build ios --release --no-codesign
-      - uses: actions/upload-artifact@v4
+      - name: Archive Unsigned iOS Build (Xcode Signing Artifact Only)
+        run: |
+          mkdir -p staged
+          (cd build/ios/iphoneos && zip -r -y "$GITHUB_WORKSPACE/staged/PauseAndPlayHere-ios-unsigned.zip" Runner.app)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pause-and-play-ios-unsigned
-          path: build/ios/iphoneos/Runner.app
+          name: build-ios-unsigned
+          path: staged/PauseAndPlayHere-ios-unsigned.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release (Installers + SHA-256 + SBOM)
+    needs: [android, windows, linux, macos, ios-unsigned]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Public Release Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate CycloneDX SBOM for Release
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'cyclonedx'
+          output: 'dist/PauseAndPlayHere-sbom.cdx.json'
+
+      - name: Validate Artifacts & Generate SHA-256 Checksums
+        run: |
+          set -euo pipefail
+          for f in \
+            dist/PauseAndPlayHere-android-arm64-v8a.apk \
+            dist/PauseAndPlayHere-android-armeabi-v7a.apk \
+            dist/PauseAndPlayHere-windows-x64.zip \
+            dist/PauseAndPlayHere-linux-x64.zip \
+            dist/PauseAndPlayHere-macos.zip \
+            dist/PauseAndPlayHere-sbom.cdx.json; do
+            test -s "$f"
+          done
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or Update Public GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag format: $TAG_NAME (expected vX.Y.Z)"
+            exit 1
+          fi
+
+          cat << 'EOF' > release-notes.md
+          ## Pause&PlayHere (${TAG_NAME}) — Verified Cross-Platform Release
+
+          Free, open-source, offline-first media player powered by dynamically linked `libmpv` & `FFmpeg` (MIT + LGPLv3). Zero ads, zero tracking, zero telemetry.
+
+          ### Downloads
+          - **Windows (Recommended):** Install from the [Microsoft Store](https://apps.microsoft.com/detail/9NT535FM807X) for automatic updates, or download `PauseAndPlayHere-windows-x64.zip`, extract, and run `pause_and_play.exe`.
+          - **Android (Most Phones):** Tap `PauseAndPlayHere-android-arm64-v8a.apk` (64-bit). For older 32-bit phones, use `PauseAndPlayHere-android-armeabi-v7a.apk`.
+          - **Linux (x64):** Install `libmpv2`, extract `PauseAndPlayHere-linux-x64.zip`, and run `pause_and_play`.
+          - **macOS:** Extract `PauseAndPlayHere-macos.zip`, move to Applications, and right-click → **Open** on first launch.
+
+          ### Supply-Chain Verification
+          - Verify installer integrity with `SHA256SUMS.txt`.
+          - Full dependency transparency is attached in `PauseAndPlayHere-sbom.cdx.json` (CycloneDX SBOM).
+          EOF
+          sed -i "s/\${TAG_NAME}/${TAG_NAME}/g" release-notes.md
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+            gh release edit "$TAG_NAME" --title "Pause&PlayHere $TAG_NAME" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --target "${{ github.sha }}" \
+              --title "Pause&PlayHere $TAG_NAME" \
+              --notes-file release-notes.md \
+              --latest
+          fi

@@ -1,7 +1,7 @@
 name: pause_and_play
 description: "Pause&PlayHere - Open-source cross-platform media player powered by libmpv & FFmpeg."
 publish_to: 'none'
-version: 1.2.0+3
+version: 1.2.1+4
 
 environment:
   sdk: '>=3.10.0 <4.0.0'
@@ -38,7 +38,7 @@ msix_config:
   publisher_display_name: "Netizen Here Labs - Aditya Kadam"
   identity_name: NetizenHereLabs-AdityaKad.PausePlayHere
   publisher: CN=5EB6FB22-23CB-4A10-9D0C-7F876593913F
-  msix_version: 1.2.0.0
+  msix_version: 1.2.1.0
   logo_path: assets/logo.png
   icons_background_color: transparent
   capabilities: internetClient

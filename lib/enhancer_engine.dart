@@ -91,13 +91,19 @@ class EnhancerEngine {
     return 'auto-copy';
   }
 
-  /// Configures libmpv for maximum stability across Desktop & Mobile with safe
-  /// memory ceilings and glitch-free hardware decoding.
+  /// Configures libmpv for both security hardening (disabling scripts, unsafe
+  /// playlist chaining, external ytdl binaries) and stability on large files.
   static Future<void> applyStabilityBaseline(
     NativePlayer player, {
     required bool hwDecodeEnabled,
     required bool fastSeekEnabled,
   }) async {
+    // Security hardening: block untrusted scripts, unsafe playlist chaining, and external ytdl
+    await _safeSet(player, 'load-scripts', 'no');
+    await _safeSet(player, 'load-unsafe-playlists', 'no');
+    await _safeSet(player, 'ytdl', 'no');
+    await _safeSet(player, 'network-timeout', '15');
+
     await _safeSet(player, 'volume-max', '200');
     await _safeSet(player, 'audio-pitch-correction', 'yes');
     await _safeSet(player, 'reset-on-next-file', 'speed');

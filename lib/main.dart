@@ -8,18 +8,13 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import 'enhancer_engine.dart';
 import 'playback_store.dart';
+import 'security_validator.dart';
 
 String? _extractInitialMediaPath(List<String> args) {
   for (final raw in args) {
-    final cleaned = raw.trim().replaceAll('"', '');
-    if (cleaned.isEmpty || cleaned.startsWith('-')) continue;
-    final lower = cleaned.toLowerCase();
-    if (lower.startsWith('http://') ||
-        lower.startsWith('https://') ||
-        lower.startsWith('rtsp://') ||
-        lower.startsWith('content://') ||
-        File(cleaned).existsSync()) {
-      return cleaned;
+    final result = SecurityValidator.validateLaunchMediaTarget(raw);
+    if (result.isValid && result.value != null) {
+      return result.value;
     }
   }
   return null;
@@ -51,7 +46,9 @@ class PauseAndPlayApp extends StatelessWidget {
         ),
         scaffoldBackgroundColor: Colors.black,
       ),
-      home: PlayerHomeScreen(initialMediaPath: initialPathOrNull(initialMediaPath)),
+      home: PlayerHomeScreen(
+        initialMediaPath: initialPathOrNull(initialMediaPath),
+      ),
     );
   }
 
@@ -130,6 +127,62 @@ class _PausePlayHereLogoPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+// ==================== Fail-Closed Network Stream Dialog ====================
+
+class _StreamUrlDialog extends StatefulWidget {
+  const _StreamUrlDialog();
+
+  @override
+  State<_StreamUrlDialog> createState() => _StreamUrlDialogState();
+}
+
+class _StreamUrlDialogState extends State<_StreamUrlDialog> {
+  final TextEditingController _controller = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final res = SecurityValidator.validateStreamUrl(_controller.text);
+    if (res.isValid && res.value != null) {
+      Navigator.pop(context, res.value);
+    } else {
+      setState(() => _errorText = res.safeError);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Open Network Stream'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: 'https://... (.m3u8, .mpd, .mp4, rtsp://)',
+          border: const OutlineInputBorder(),
+          errorText: _errorText,
+        ),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('Play Stream'),
+        ),
+      ],
+    );
+  }
 }
 
 // ==================== Main Player Screen ====================
@@ -667,6 +720,17 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     bool rescanFolder = true,
     bool ignoreResume = false,
   }) async {
+    // Fail-closed validation on all incoming paths and URLs
+    final check = SecurityValidator.validateLaunchMediaTarget(path);
+    if (!check.isValid || check.value == null) {
+      _showHud(
+        check.safeError ?? 'Cannot open media source.',
+        icon: Icons.gpp_bad_outlined,
+      );
+      return;
+    }
+    final safePath = check.value!;
+
     _cancelUpNext();
     if (_hasMedia && _currentPath.isNotEmpty) {
       await _saveCurrentProgress(force: true);
@@ -683,17 +747,17 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _lastDroppedFrames = 0;
 
     if (rescanFolder) {
-      _playlistPaths = PlaybackStore.scanSiblingMedia(path);
+      _playlistPaths = PlaybackStore.scanSiblingMedia(safePath);
     }
-    final normalized = path.toLowerCase();
+    final normalized = safePath.toLowerCase();
     _currentPlaylistIndex =
         _playlistPaths.indexWhere((p) => p.toLowerCase() == normalized);
     if (_currentPlaylistIndex == -1) {
-      _playlistPaths = [path];
+      _playlistPaths = [safePath];
       _currentPlaylistIndex = 0;
     }
 
-    _pendingResumeSeek = ignoreResume ? null : _store.getSavedPosition(path);
+    _pendingResumeSeek = ignoreResume ? null : _store.getSavedPosition(safePath);
     await _resetSpeedState(resetNormalSpeed: true);
 
     final platform = _player.platform;
@@ -706,15 +770,15 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _positionNotifier.value = Duration.zero;
     _durationNotifier.value = Duration.zero;
 
-    await _player.open(Media(path));
+    await _player.open(Media(safePath));
     await _resetSpeedState(resetNormalSpeed: true);
     await _applyVolume(_volume);
 
-    final title = displayName ?? _extractFileName(path);
+    final title = displayName ?? _extractFileName(safePath);
     if (!mounted) return;
     setState(() {
       _hasMedia = true;
-      _currentPath = path;
+      _currentPath = safePath;
       _currentTitle = title;
     });
     _bumpControlsVisibility();
@@ -726,7 +790,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     final typeGroup = XTypeGroup(
       label: 'All Audio & Video Media',
       extensions: PlaybackStore.supportedExtensions.toList(),
-      uniformTypeIdentifiers: const ['public.audiovisual-content', 'public.audio', 'public.movie', 'public.data'],
+      uniformTypeIdentifiers: const [
+        'public.audiovisual-content',
+        'public.audio',
+        'public.movie',
+        'public.data',
+      ],
     );
     const anyGroup = XTypeGroup(label: 'All Files (*.*)');
     final XFile? file = await openFile(
@@ -742,37 +811,15 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Future<void> _openNetworkUrlDialog() async {
     await _resetSpeedState(resetNormalSpeed: true);
     if (!mounted) return;
-    final controller = TextEditingController();
-    final url = await showDialog<String>(
+    final validUrl = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Open Network Stream'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'https://... (.m3u8, .mpd, .mp4, rtsp://)',
-            border: OutlineInputBorder(),
-          ),
-          onSubmitted: (val) => Navigator.pop(ctx, val.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('Play Stream'),
-          ),
-        ],
-      ),
+      builder: (_) => const _StreamUrlDialog(),
     );
-    if (url == null || url.isEmpty) {
+    if (validUrl == null || validUrl.isEmpty) {
       _focusNode.requestFocus();
       return;
     }
-    await _openMediaPath(url, displayName: url);
+    await _openMediaPath(validUrl, displayName: validUrl);
   }
 
   Future<void> _loadExternalSubtitle() async {
@@ -2041,7 +2088,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text('Pause&PlayHere v1.2 Guide',
+                            Text('Pause&PlayHere v1.2.1 Guide',
                                 style: TextStyle(
                                     fontSize: 19, fontWeight: FontWeight.bold)),
                             Text(
@@ -2150,7 +2197,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                                 showLicensePage(
                                   context: ctx,
                                   applicationName: 'Pause&PlayHere',
-                                  applicationVersion: '1.2.0',
+                                  applicationVersion: '1.2.1',
                                   applicationIcon: const Padding(
                                     padding: EdgeInsets.all(8),
                                     child: PausePlayHereLogo(size: 48),
@@ -2490,9 +2537,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
             child: Row(
               children: [
                 IconButton(
-                  tooltip: _isFullscreen
-                      ? 'Exit Fullscreen'
-                      : 'Fullscreen',
+                  tooltip: _isFullscreen ? 'Exit Fullscreen' : 'Fullscreen',
                   icon: Icon(
                     _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
                     color: Colors.white70,
@@ -2525,7 +2570,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     ),
                     const SizedBox(height: 6),
                     const Text(
-                      'Open-Source Cross-Platform Media Player • v1.2',
+                      'Open-Source Cross-Platform Media Player • v1.2.1',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.white70, fontSize: 14),
                     ),
