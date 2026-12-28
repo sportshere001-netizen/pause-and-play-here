@@ -7,7 +7,9 @@ import 'package:file_selector/file_selector.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import 'android_library_view.dart';
 import 'enhancer_engine.dart';
+import 'media_library.dart';
 import 'playback_store.dart';
 import 'security_validator.dart';
 
@@ -162,15 +164,26 @@ class _StreamUrlDialogState extends State<_StreamUrlDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: const Text('Open Network Stream'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        decoration: InputDecoration(
-          hintText: 'https://... (.m3u8, .mpd, .mp4, rtsp://)',
-          border: const OutlineInputBorder(),
-          errorText: _errorText,
-        ),
-        onSubmitted: (_) => _submit(),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            decoration: InputDecoration(
+              hintText: 'https://... (.m3u8, .mpd, .mp4, rtsp://)',
+              border: const OutlineInputBorder(),
+              errorText: _errorText,
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Streams with usernames, passwords, or auth tokens are never saved to history and are masked on screen.',
+            style: TextStyle(fontSize: 11.5, color: Colors.white60),
+          ),
+        ],
       ),
       actions: [
         TextButton(
@@ -207,7 +220,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
   bool get _isMobile => Platform.isAndroid || Platform.isIOS;
 
-  // Decoupled ValueNotifiers prevent 60fps Video widget rebuilds on huge files
   final ValueNotifier<Duration> _positionNotifier =
       ValueNotifier<Duration>(Duration.zero);
   final ValueNotifier<Duration> _durationNotifier =
@@ -227,7 +239,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   DateTime _lastProgressSave = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // Folder Playlist & Auto-Play Next Episode
+  // Queue & Auto-Play Next Episode
   List<String> _playlistPaths = [];
   int _currentPlaylistIndex = -1;
   bool _autoPlayNext = true;
@@ -235,7 +247,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Timer? _upNextTimer;
   int _upNextCountdown = 0;
 
-  // Zero-lag seeking state
+  // Fast keyframe seeking state
   bool _fastSeekEnabled = true;
   Duration? _seekAnchorPosition;
   int _accumulatedSeekSec = 0;
@@ -251,27 +263,33 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   Timer? _holdKeyTimer;
   static const List<double> _boostSteps = [1.5, 2.0, 3.0, 4.0, 5.0];
 
-  // Gestures: Volume (0–200%) & Brightness overlay (0.2–1.0)
+  // Gestures: Volume (0–200%) & Brightness (hardware on Android, overlay fallback on desktop)
   double _volume = 100.0;
   bool _isMuted = false;
   double _brightness = 1.0;
   bool _isLocked = false;
+  bool _backgroundAudioPlay = false;
 
   // Aspect ratio cycling
   int _aspectIndex = 0;
   final List<String> _aspectLabels = ['Fit', 'Fill', '16:9', '4:3', '21:9'];
   final List<double?> _aspectRatios = [null, null, 16 / 9, 4 / 3, 21 / 9];
 
-  // Hardware-Safe Enhancer & Engine State
-  bool _hwDecodeEnabled = true;
-  bool _passthroughEnabled = false;
+  // Verified Hardware Decode, Passthrough & GPU Enhancer State
+  bool _hwDecodeRequested = true;
+  bool _hwDecodeVerified = false;
+  String _activeHwdecLabel = 'HW+';
+  PassthroughProfile _passthroughProfile = PassthroughProfile.off;
+  bool _passthroughVerified = false;
+  String _activeAudioOutputLabel = 'PCM';
   VideoEnhancerMode _videoEnhancer = VideoEnhancerMode.eco;
   AudioEnhancerMode _audioEnhancer = AudioEnhancerMode.direct;
   AudioSampleRateMode _sampleRateMode = AudioSampleRateMode.nativeAuto;
   Timer? _gpuWatchdogTimer;
+  final GpuWatchdogEvaluator _watchdog = GpuWatchdogEvaluator();
   int _lastDroppedFrames = 0;
 
-  // Classic Power Tools (A-B Loop, Sync Delays, GPU Color, Rotate, Sleep Timer)
+  // Power Tools (A-B Loop, Sync Delays, GPU Color, Rotate, Sleep Timer)
   Duration? _loopA;
   Duration? _loopB;
   DateTime _lastAbLoopJump = DateTime.fromMillisecondsSinceEpoch(0);
@@ -324,7 +342,13 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     if (mounted) {
       setState(() => _recentEntries = _store.getRecentEntries());
     }
-    final initialPath = widget.initialMediaPath;
+
+    AndroidNativeBridge.listenExternalIntents((path) {
+      if (mounted) _openMediaPath(path);
+    });
+    final androidIntentPath = await AndroidNativeBridge.consumeInitialIntent();
+    final initialPath = widget.initialMediaPath ?? androidIntentPath;
+
     if (initialPath != null && mounted) {
       await _openMediaPath(initialPath);
     }
@@ -335,7 +359,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     if (platform is NativePlayer) {
       await EnhancerEngine.applyStabilityBaseline(
         platform,
-        hwDecodeEnabled: _hwDecodeEnabled,
+        hwDecodeEnabled: _hwDecodeRequested,
         fastSeekEnabled: _fastSeekEnabled,
       );
       await EnhancerEngine.applyVideoEnhancer(
@@ -346,12 +370,15 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         userSaturation: _gpuSaturation,
         userGamma: _gpuGamma,
       );
-      await EnhancerEngine.applyAudioEnhancer(
+      final audioRes = await EnhancerEngine.applyAndVerifyAudioEnhancer(
         platform,
         mode: _audioEnhancer,
         sampleRate: _sampleRateMode,
-        passthroughEnabled: _passthroughEnabled,
+        passthrough: _passthroughProfile,
+        hasActiveMedia: _hasMedia,
       );
+      _passthroughVerified = audioRes.active;
+      _activeAudioOutputLabel = audioRes.activeBackend;
     }
   }
 
@@ -366,21 +393,21 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       final drops = await EnhancerEngine.readDroppedFrames(platform);
       final delta = drops - _lastDroppedFrames;
       _lastDroppedFrames = drops;
+      final fps = await EnhancerEngine.readVideoFps(platform);
 
-      if (delta > 28 && mounted) {
-        _videoEnhancer = VideoEnhancerMode.eco;
-        await EnhancerEngine.applyVideoEnhancer(
-          platform,
-          _videoEnhancer,
-          userBrightness: _gpuBrightness,
-          userContrast: _gpuContrast,
-          userSaturation: _gpuSaturation,
-          userGamma: _gpuGamma,
-        );
+      if (_watchdog.evaluateWindow(
+            droppedDelta: delta,
+            fps: fps,
+            windowSeconds: 4.0,
+            now: DateTime.now(),
+          ) &&
+          mounted) {
+        _videoEnhancer = _videoEnhancer.stepDown();
+        await _reapplyVideoEnhancer();
         if (mounted) {
           setState(() {});
           _showHud(
-            'High GPU load detected — Enhancer switched to Eco Safe',
+            'Sustained frame drops — stepped down to ${_videoEnhancer.label}',
             icon: Icons.shield_outlined,
           );
         }
@@ -392,6 +419,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _subs.add(_player.stream.playing.listen((v) {
       if (!mounted) return;
       setState(() => _isPlaying = v);
+      AndroidNativeBridge.setKeepScreenOn(v);
       if (!v && _hasMedia) {
         _saveCurrentProgress(force: true);
       }
@@ -457,7 +485,10 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _saveCurrentProgress(force: true);
-      if (_isMobile && state == AppLifecycleState.paused && _isPlaying) {
+      if (_isMobile &&
+          !_backgroundAudioPlay &&
+          state == AppLifecycleState.paused &&
+          _isPlaying) {
         _player.pause();
       }
     }
@@ -466,6 +497,8 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    AndroidNativeBridge.setKeepScreenOn(false);
+    AndroidNativeBridge.setHardwareBrightness(-1.0);
     _holdKeyTimer?.cancel();
     _hideControlsTimer?.cancel();
     _hudTimer?.cancel();
@@ -491,6 +524,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     bool completed = false,
   }) async {
     if (!_hasMedia || _currentPath.isEmpty) return;
+    if (SecurityValidator.containsSensitiveCredentials(_currentPath)) return;
     final now = DateTime.now();
     if (!force && !completed && now.difference(_lastProgressSave).inSeconds < 5) {
       return;
@@ -524,6 +558,8 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     await _saveCurrentProgress(force: true);
     await _resetSpeedState(resetNormalSpeed: true);
     await _player.stop();
+    AndroidNativeBridge.setKeepScreenOn(false);
+    AndroidNativeBridge.setHardwareBrightness(-1.0);
     if (_isMobile && _isFullscreen) {
       await _setFullscreen(false);
     }
@@ -539,7 +575,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _focusNode.requestFocus();
   }
 
-  // -------------------- Auto-Play Next & Folder Queue --------------------
+  // -------------------- Auto-Play Next & Folder/Series Queue --------------------
 
   bool get _hasNextEpisode =>
       _playlistPaths.length > 1 &&
@@ -684,7 +720,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       _hudIcon = icon;
     });
     if (!persistent) {
-      _hudTimer = Timer(const Duration(milliseconds: 1400), () {
+      _hudTimer = Timer(const Duration(milliseconds: 1500), () {
         if (mounted && !_isSpeedBoostActive) {
           setState(() {
             _hudMessage = null;
@@ -720,8 +756,8 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     String? displayName,
     bool rescanFolder = true,
     bool ignoreResume = false,
+    List<String>? customQueue,
   }) async {
-    // Fail-closed validation on all incoming paths and URLs
     final check = SecurityValidator.validateLaunchMediaTarget(path);
     if (!check.isValid || check.value == null) {
       _showHud(
@@ -746,10 +782,14 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _subDelaySec = 0.0;
     _rotationDegrees = 0;
     _lastDroppedFrames = 0;
+    _watchdog.notifySeekOrOpen(DateTime.now());
 
-    if (rescanFolder) {
+    if (customQueue != null && customQueue.isNotEmpty) {
+      _playlistPaths = List<String>.from(customQueue);
+    } else if (rescanFolder) {
       _playlistPaths = PlaybackStore.scanSiblingMedia(safePath);
     }
+
     final normalized = safePath.toLowerCase();
     _currentPlaylistIndex =
         _playlistPaths.indexWhere((p) => p.toLowerCase() == normalized);
@@ -775,13 +815,40 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     await _resetSpeedState(resetNormalSpeed: true);
     await _applyVolume(_volume);
 
-    final title = displayName ?? _extractFileName(safePath);
+    final rawTitle = displayName ?? _extractFileName(safePath);
+    final safeTitle = SecurityValidator.redactUrlForDisplay(rawTitle);
+
     if (!mounted) return;
     setState(() {
       _hasMedia = true;
       _currentPath = safePath;
-      _currentTitle = title;
+      _currentTitle = safeTitle;
     });
+
+    // Verify actual engine hardware decode & audio passthrough state after open
+    if (platform is NativePlayer) {
+      final hwRes = await EnhancerEngine.setAndVerifyHardwareDecode(
+        platform,
+        enable: _hwDecodeRequested,
+        hasActiveVideo: true,
+      );
+      final audioRes = await EnhancerEngine.applyAndVerifyAudioEnhancer(
+        platform,
+        mode: _audioEnhancer,
+        sampleRate: _sampleRateMode,
+        passthrough: _passthroughProfile,
+        hasActiveMedia: true,
+      );
+      if (mounted) {
+        setState(() {
+          _hwDecodeVerified = hwRes.active;
+          _activeHwdecLabel = hwRes.active ? 'HW (${hwRes.activeBackend})' : 'SW';
+          _passthroughVerified = audioRes.active;
+          _activeAudioOutputLabel = audioRes.activeBackend;
+        });
+      }
+    }
+
     _bumpControlsVisibility();
     _focusNode.requestFocus();
   }
@@ -820,7 +887,10 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       _focusNode.requestFocus();
       return;
     }
-    await _openMediaPath(validUrl, displayName: validUrl);
+    await _openMediaPath(
+      validUrl,
+      displayName: SecurityValidator.redactUrlForDisplay(validUrl),
+    );
   }
 
   Future<void> _loadExternalSubtitle() async {
@@ -899,12 +969,13 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     _showHud('${_normalSpeed.toStringAsFixed(2)}x Normal', icon: Icons.speed);
   }
 
-  // -------------------- Zero-Lag Seeking, Frame Step & Power Controls --------------------
+  // -------------------- Fast Keyframe Seeking & True Native Frame Step --------------------
 
   void _seekRelative(int seconds) {
     final duration = _durationNotifier.value;
     if (!_hasMedia || duration.inMilliseconds <= 0) return;
 
+    _watchdog.notifySeekOrOpen(DateTime.now());
     final bool isFreshSeek = _seekAnchorPosition == null;
     final Duration base = _seekAnchorPosition ?? _positionNotifier.value;
     final int targetMs = (base.inMilliseconds + seconds * 1000)
@@ -937,20 +1008,31 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     }
   }
 
+  /// True libmpv native single-frame stepping (respects actual video frame rate).
   Future<void> _stepSingleFrame(int direction) async {
     if (!_hasMedia) return;
-    if (_isPlaying) await _player.pause();
-    final cur = _positionNotifier.value;
-    final dur = _durationNotifier.value;
-    final nextMs =
-        (cur.inMilliseconds + direction * 40).clamp(0, dur.inMilliseconds);
-    final target = Duration(milliseconds: nextMs);
-    await _player.seek(target);
-    _positionNotifier.value = target;
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+
+    final res = await EnhancerEngine.stepSingleFrame(
+      platform,
+      forward: direction > 0,
+    );
+    if (!res.supported) {
+      _showHud('Frame stepping unavailable for audio-only media',
+          icon: Icons.filter_frames);
+      return;
+    }
+    if (res.position != null) {
+      _positionNotifier.value = res.position!;
+    }
+    final frameTag = res.frameNumber != null
+        ? 'Frame #${res.frameNumber}'
+        : (direction > 0 ? 'Frame +1' : 'Frame -1');
     _showHud(
-      direction > 0
-          ? 'Frame +1  (${_formatDuration(target)})'
-          : 'Frame -1  (${_formatDuration(target)})',
+      res.position != null
+          ? '$frameTag  (${_formatDuration(res.position!)})'
+          : frameTag,
       icon: Icons.filter_frames,
     );
   }
@@ -1077,35 +1159,29 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
 
   Future<void> _toggleHardwareDecode() async {
     final platform = _player.platform;
-    _hwDecodeEnabled = !_hwDecodeEnabled;
+    _hwDecodeRequested = !_hwDecodeRequested;
     if (platform is NativePlayer) {
-      await platform.setProperty(
-        'hwdec',
-        _hwDecodeEnabled ? EnhancerEngine.preferredHwdecMode() : 'no',
+      final res = await EnhancerEngine.setAndVerifyHardwareDecode(
+        platform,
+        enable: _hwDecodeRequested,
+        hasActiveVideo: _hasMedia,
       );
+      _hwDecodeVerified = res.active;
+      _activeHwdecLabel = res.active ? 'HW (${res.activeBackend})' : 'SW';
+      if (mounted) setState(() {});
+      _showHud(res.message, icon: Icons.memory);
     }
-    if (mounted) setState(() {});
-    _showHud(
-      _hwDecodeEnabled ? 'HW+ GPU Safe Decode: ON' : 'SW CPU Decode: ON',
-      icon: Icons.memory,
-    );
   }
 
-  Future<void> _togglePassthrough() async {
-    _passthroughEnabled = !_passthroughEnabled;
-    await _reapplyAudioEnhancer();
-    if (mounted) setState(() {});
-    _showHud(
-      _passthroughEnabled
-          ? 'HDMI Passthrough ON (Compatible AVR)'
-          : 'HDMI Passthrough OFF (PCM)',
-      icon: Icons.surround_sound,
-    );
+  Future<void> _setPassthroughProfile(PassthroughProfile profile) async {
+    _passthroughProfile = profile;
+    await _reapplyAudioEnhancer(showNotification: true);
   }
 
   Future<void> _reapplyVideoEnhancer() async {
     final platform = _player.platform;
     if (platform is NativePlayer) {
+      _watchdog.reset();
       _lastDroppedFrames = await EnhancerEngine.readDroppedFrames(platform);
       await EnhancerEngine.applyVideoEnhancer(
         platform,
@@ -1118,15 +1194,25 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
     }
   }
 
-  Future<void> _reapplyAudioEnhancer() async {
+  Future<void> _reapplyAudioEnhancer({bool showNotification = false}) async {
     final platform = _player.platform;
     if (platform is NativePlayer) {
-      await EnhancerEngine.applyAudioEnhancer(
+      final res = await EnhancerEngine.applyAndVerifyAudioEnhancer(
         platform,
         mode: _audioEnhancer,
         sampleRate: _sampleRateMode,
-        passthroughEnabled: _passthroughEnabled,
+        passthrough: _passthroughProfile,
+        hasActiveMedia: _hasMedia,
       );
+      if (mounted) {
+        setState(() {
+          _passthroughVerified = res.active;
+          _activeAudioOutputLabel = res.activeBackend;
+        });
+      }
+      if (showNotification) {
+        _showHud(res.message, icon: Icons.surround_sound);
+      }
     }
   }
 
@@ -1416,7 +1502,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Video & Audio Enhancer',
+                        'GPU Video Scaling & Audio Filters',
                         style: TextStyle(
                             fontSize: 18, fontWeight: FontWeight.bold),
                       ),
@@ -1425,11 +1511,11 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'Hardware-safe GPU scaling with automatic frame-drop protection.',
+                  'Uses real-time libmpv GPU scaling & sharpening shaders (not AI super-resolution) with sustained drop-rate protection.',
                   style: TextStyle(fontSize: 12, color: Colors.white60),
                 ),
                 const Divider(height: 22),
-                const Text('Video Upscaler & Clarity Mode',
+                const Text('Video Scaling & Sharpening Preset',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 const SizedBox(height: 6),
                 RadioGroup<VideoEnhancerMode>(
@@ -1440,7 +1526,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     await _reapplyVideoEnhancer();
                     if (mounted) setState(() {});
                     if (ctx.mounted) setModalState(() {});
-                    _showHud('Video Enhancer: ${val.label}',
+                    _showHud('Video Scaling: ${val.label}',
                         icon: Icons.auto_awesome);
                   },
                   child: Column(
@@ -1458,18 +1544,18 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   ),
                 ),
                 const Divider(height: 22),
-                const Text('Studio Audio Enhancer',
+                const Text('Studio Audio Filters',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 const SizedBox(height: 6),
                 RadioGroup<AudioEnhancerMode>(
                   groupValue: _audioEnhancer,
                   onChanged: (val) async {
-                    if (_passthroughEnabled || val == null) return;
+                    if (_passthroughVerified || val == null) return;
                     _audioEnhancer = val;
                     await _reapplyAudioEnhancer();
                     if (mounted) setState(() {});
                     if (ctx.mounted) setModalState(() {});
-                    _showHud('Audio Enhancer: ${val.label}',
+                    _showHud('Audio Filter: ${val.label}',
                         icon: Icons.graphic_eq);
                   },
                   child: Column(
@@ -1477,7 +1563,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                       for (final mode in AudioEnhancerMode.values)
                         RadioListTile<AudioEnhancerMode>(
                           dense: true,
-                          enabled: !_passthroughEnabled,
+                          enabled: !_passthroughVerified,
                           activeColor: const Color(0xFF00D4B8),
                           title: Text(mode.label),
                           subtitle: Text(mode.description,
@@ -1489,9 +1575,9 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                 ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Hi-Res DAC Resampling'),
-                  subtitle: Text(_passthroughEnabled
-                      ? 'Disabled while HDMI Passthrough is ON'
+                  title: const Text('SOXR Audio Resampling'),
+                  subtitle: Text(_passthroughVerified
+                      ? 'Disabled while verified HDMI Passthrough is active'
                       : 'Open-source SOXR resampler'),
                   trailing: DropdownButton<AudioSampleRateMode>(
                     value: _sampleRateMode,
@@ -1499,7 +1585,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         .map((m) =>
                             DropdownMenuItem(value: m, child: Text(m.label)))
                         .toList(),
-                    onChanged: _passthroughEnabled
+                    onChanged: _passthroughVerified
                         ? null
                         : (val) async {
                             if (val == null) return;
@@ -1528,11 +1614,11 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                       await _reapplyAudioEnhancer();
                       if (mounted) setState(() {});
                       if (ctx.mounted) setModalState(() {});
-                      _showHud('Reset all enhancers to Eco Safe defaults',
+                      _showHud('Reset all filters to Standard Eco',
                           icon: Icons.restart_alt);
                     },
                     icon: const Icon(Icons.restart_alt),
-                    label: const Text('Reset to Eco Safe'),
+                    label: const Text('Reset to Standard'),
                   ),
                 ),
               ],
@@ -1596,12 +1682,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     OutlinedButton.icon(
                       onPressed: () => _stepSingleFrame(-1),
                       icon: const Icon(Icons.skip_previous, size: 18),
-                      label: const Text('Frame -1'),
+                      label: const Text('Prev Frame'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => _stepSingleFrame(1),
                       icon: const Icon(Icons.skip_next, size: 18),
-                      label: const Text('Frame +1'),
+                      label: const Text('Next Frame'),
                     ),
                   ],
                 ),
@@ -1758,7 +1844,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   ),
                 ),
                 const Divider(height: 20),
-                const Text('GPU Color Tuner (Zero CPU Load)',
+                const Text('GPU Color Tuner',
                     style: TextStyle(fontWeight: FontWeight.w600)),
                 _colorSlider(
                   label: 'Brightness',
@@ -1855,19 +1941,20 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _statRow('File', _currentTitle),
+                _statRow('Source', _currentTitle),
                 _statRow('Video Codec', stats.videoCodec),
                 _statRow('Resolution', stats.resolution),
                 _statRow('Frame Rate', stats.fps),
                 _statRow('Video Bitrate', stats.videoBitrate),
-                _statRow('Active Decoder', stats.hwdec),
+                _statRow('Verified Decoder', stats.hwdec),
                 _statRow('Dropped Frames', stats.droppedFrames),
                 const Divider(),
                 _statRow('Audio Codec', stats.audioCodec),
+                _statRow('Audio Output', stats.audioOutFormat),
                 _statRow('Channels / Rate',
                     '${stats.audioChannels}  •  ${stats.sampleRate}'),
-                _statRow('Video Enhancer', _videoEnhancer.label),
-                _statRow('Audio Enhancer', _audioEnhancer.label),
+                _statRow('Video Scaling', _videoEnhancer.label),
+                _statRow('Audio Filter', _audioEnhancer.label),
               ],
             ),
           ),
@@ -1889,7 +1976,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 115,
+            width: 118,
             child: Text(label,
                 style: const TextStyle(color: Colors.white60, fontSize: 13)),
           ),
@@ -2012,9 +2099,21 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   setModalState(() {});
                 },
               ),
+              if (_isMobile)
+                SwitchListTile(
+                  title: const Text('Background Audio Playback'),
+                  subtitle:
+                      const Text('Keep playing audio when switching apps'),
+                  value: _backgroundAudioPlay,
+                  onChanged: (v) {
+                    setState(() => _backgroundAudioPlay = v);
+                    setModalState(() {});
+                  },
+                ),
               SwitchListTile(
-                title: const Text('Fast Keyframe Seek (Zero-Lag 4K/8K)'),
-                subtitle: const Text('Snaps instantly on +10s / -10s skips'),
+                title: const Text('Fast Keyframe Seek'),
+                subtitle: const Text(
+                    'Snaps to nearest keyframe on skips (speed depends on file GOP & storage)'),
                 value: _fastSeekEnabled,
                 onChanged: (_) async {
                   await _toggleFastSeek();
@@ -2022,25 +2121,37 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                 },
               ),
               SwitchListTile(
-                title: const Text('GPU Hardware Acceleration (HW+ Safe)'),
+                title: const Text('GPU Hardware Acceleration'),
                 subtitle: Text(
-                    'Active backend: ${EnhancerEngine.preferredHwdecMode()}'),
-                value: _hwDecodeEnabled,
+                  _hasMedia
+                      ? 'Verified active: $_activeHwdecLabel'
+                      : 'Preferred backend: ${EnhancerEngine.preferredHwdecMode()}',
+                ),
+                value: _hasMedia ? _hwDecodeVerified : _hwDecodeRequested,
                 onChanged: (_) async {
                   await _toggleHardwareDecode();
                   if (ctx.mounted) setModalState(() {});
                 },
               ),
               if (_isDesktop)
-                SwitchListTile(
+                ListTile(
                   title: const Text('HDMI Bitstream Passthrough'),
-                  subtitle: const Text(
-                      'Send raw bitstream audio to compatible AVR'),
-                  value: _passthroughEnabled,
-                  onChanged: (_) async {
-                    await _togglePassthrough();
-                    if (ctx.mounted) setModalState(() {});
-                  },
+                  subtitle: Text(
+                    'Active output: $_activeAudioOutputLabel (auto-falls back to PCM if unsupported)',
+                  ),
+                  trailing: DropdownButton<PassthroughProfile>(
+                    value: _passthroughProfile,
+                    items: PassthroughProfile.values
+                        .map((p) =>
+                            DropdownMenuItem(value: p, child: Text(p.label)))
+                        .toList(),
+                    onChanged: (val) async {
+                      if (val != null) {
+                        await _setPassthroughProfile(val);
+                        if (ctx.mounted) setModalState(() {});
+                      }
+                    },
+                  ),
                 ),
               ListTile(
                 title: const Text('Normal Playback Speed'),
@@ -2089,11 +2200,11 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text('Pause&PlayHere v1.2.1 Guide',
+                            Text('Pause&PlayHere v1.3.0 Guide',
                                 style: TextStyle(
                                     fontSize: 19, fontWeight: FontWeight.bold)),
                             Text(
-                              'Cross-platform controls, enhancer, queue & legal notices',
+                              'Controls, honest GPU scaling, platform maturity & open-source legal notices',
                               style: TextStyle(
                                   fontSize: 12, color: Colors.white60),
                             ),
@@ -2115,8 +2226,8 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                   tabs: [
                     Tab(icon: Icon(Icons.fast_forward), text: 'Speed & Queue'),
                     Tab(icon: Icon(Icons.keyboard), text: 'Shortcuts'),
-                    Tab(icon: Icon(Icons.auto_awesome), text: 'Enhancer'),
-                    Tab(icon: Icon(Icons.gavel_rounded), text: 'Legal'),
+                    Tab(icon: Icon(Icons.auto_awesome), text: 'Scaling & Audio'),
+                    Tab(icon: Icon(Icons.gavel_rounded), text: 'Legal & Platforms'),
                   ],
                 ),
                 Expanded(
@@ -2127,22 +2238,22 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         children: [
                           _guideCard(
                             icon: Icons.bolt,
-                            title: 'Hold-to-Boost (2x → 3x → 4x → 5x)',
+                            title: 'Hold-to-Boost (1.5x → 5.0x)',
                             body:
                                 'Desktop: Hold Spacebar, S, or Left Click for 2x and tap Right Arrow for 3x–5x.\n'
-                                'Mobile / Touch: Long-press anywhere for 2x, then slide your finger right while holding to step up to 3x → 4x → 5x.',
+                                'Mobile / Touch: Long-press anywhere for 2x, then slide right while holding to climb to 3x → 4x → 5x (or slide left for 1.5x).',
                           ),
                           _guideCard(
                             icon: Icons.history,
-                            title: 'Offline Resume & Continue Watching',
+                            title: 'Private Offline Resume & Credential Safety',
                             body:
-                                'Automatically saves your stopping point inside private app storage and resumes cleanly next time.',
+                                'Saves local playback progress in private app storage. Network URLs containing usernames, passwords, or auth tokens are never saved to history.',
                           ),
                           _guideCard(
                             icon: Icons.touch_app,
                             title: 'Touch & Desktop Gestures',
                             body:
-                                'Drag left half vertically for brightness, right half for 200% volume boost, double-tap left/right to seek ±10s, or lock controls.',
+                                'Drag left half vertically for brightness (hardware screen brightness on Android), right half for 200% volume boost, double-tap left/right to skip ±10s, or lock controls.',
                           ),
                         ],
                       ),
@@ -2153,14 +2264,14 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                           _shortcutRow('Space (Tap / Hold)',
                               'Pause-Play / Hold for 2x–5x Boost'),
                           _shortcutRow('→ / ←',
-                              'Zero-Lag Skip ±10s (or Step Speed if holding)'),
+                              'Fast Keyframe Skip ±10s (or Step Speed if holding)'),
                           _shortcutRow('N / P', 'Next / Previous Video'),
-                          _shortcutRow('E / T', 'Enhancer / Power Tools'),
+                          _shortcutRow('E / T', 'GPU Scaling / Power Tools'),
                           _shortcutRow('Shift + S', 'Save PNG Snapshot'),
                           _shortcutRow('Shift + R / R', 'Restart / Rotate 90°'),
                           _shortcutRow('[ / ] / \\', 'A-B Loop Start / End / Clear'),
-                          _shortcutRow('. / ,', 'Step Forward / Back 1 Frame'),
-                          _shortcutRow('I', 'Codec & Dropped-Frame Inspector'),
+                          _shortcutRow('. / ,', 'Native Single Frame Forward / Back'),
+                          _shortcutRow('I', 'Verified Codec & Decoder Inspector'),
                           _shortcutRow('↑ / ↓ / M', 'Volume (0%–200%) / Mute'),
                           _shortcutRow('A / H / L / G', 'Aspect / HW+ / Lock / Guide'),
                         ],
@@ -2170,15 +2281,15 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         children: [
                           _guideCard(
                             icon: Icons.auto_awesome,
-                            title: 'GPU Video Enhancer (Auto-Safe)',
+                            title: 'GPU Scaling & Sharpening (Not AI Super-Resolution)',
                             body:
-                                'Choose Eco Safe, Crisp HD+, Cinema 4K/8K, or Master 8K–16K GPU shaders. An automatic safety watchdog returns to Eco Safe if frame drops spike.',
+                                'Applies real-time libmpv GPU scaling kernels (Bilinear, Spline36, EWA LanczosSharp) and debanding. A sustained drop-rate watchdog steps down one tier if dropped frames exceed 10% across two consecutive windows.',
                           ),
                           _guideCard(
                             icon: Icons.graphic_eq,
-                            title: 'Clean Studio Audio & SOXR Resampling',
+                            title: 'Verified HDMI Passthrough & Studio Audio',
                             body:
-                                'Pick Pure Direct, Studio Clean & Voice, Cinema Spatial & Bass, or Night Mode with anti-clipping protection.',
+                                'Checks track codec eligibility and audio sink output format, automatically falling back to PCM if unsupported. Includes Studio Clean, Cinema Spatial, Night Mode, and SOXR resampling.',
                           ),
                         ],
                       ),
@@ -2186,10 +2297,19 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         padding: const EdgeInsets.all(20),
                         children: [
                           _guideCard(
-                            icon: Icons.verified_user,
-                            title: '100% Open-Source & Global Legal Safety',
+                            icon: Icons.devices_other,
+                            title: 'Platform Maturity Status',
                             body:
-                                'Pause&PlayHere is free, offline-first open-source software (MIT License). It dynamically links FFmpeg (LGPLv3) and libmpv (LGPLv2.1+) with zero ads, zero tracking, and zero personal data collection.',
+                                '• Windows x64: Tested (Primary — Microsoft Store & GitHub).\n'
+                                '• Android ARM64/ARMv7: Active Beta (MediaStore library, Series, PiP, Open-With).\n'
+                                '• Linux x64 & macOS: CI-Built / Community Tested.\n'
+                                '• iOS: Experimental (Unsigned CI build; requires Xcode signing).',
+                          ),
+                          _guideCard(
+                            icon: Icons.verified_user,
+                            title: '100% Open-Source & Global Legal Compliance',
+                            body:
+                                'Pause&PlayHere is free, offline-first open-source software (MIT License). It dynamically links FFmpeg (LGPLv3) and libmpv (LGPLv2.1+) with zero ads, zero telemetry, and zero personal data collection.',
                           ),
                           Align(
                             alignment: Alignment.centerLeft,
@@ -2198,7 +2318,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                                 showLicensePage(
                                   context: ctx,
                                   applicationName: 'Pause&PlayHere',
-                                  applicationVersion: '1.2.1',
+                                  applicationVersion: '1.3.0',
                                   applicationIcon: const Padding(
                                     padding: EdgeInsets.all(8),
                                     child: PausePlayHereLogo(size: 48),
@@ -2365,12 +2485,14 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
               else
                 _buildWelcomeView(),
 
-              IgnorePointer(
-                child: Container(
-                  color: Color.fromRGBO(
-                      0, 0, 0, (1.0 - _brightness).clamp(0.0, 0.8)),
+              // Software brightness dimmer used only on non-Android platforms
+              if (!Platform.isAndroid)
+                IgnorePointer(
+                  child: Container(
+                    color: Color.fromRGBO(
+                        0, 0, 0, (1.0 - _brightness).clamp(0.0, 0.8)),
+                  ),
                 ),
-              ),
 
               if (_hasMedia)
                 LayoutBuilder(
@@ -2403,8 +2525,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                       } else {
                         setState(() {
                           _brightness =
-                              (_brightness + delta * 0.004).clamp(0.2, 1.0);
+                              (_brightness + delta * 0.004).clamp(0.05, 1.0);
                         });
+                        if (Platform.isAndroid) {
+                          AndroidNativeBridge.setHardwareBrightness(
+                              _brightness);
+                        }
                         _showHud('Brightness ${(_brightness * 100).round()}%',
                             icon: Icons.brightness_6);
                       }
@@ -2529,6 +2655,29 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
   }
 
   Widget _buildWelcomeView() {
+    if (Platform.isAndroid) {
+      return AndroidLibraryView(
+        recentEntries: _recentEntries,
+        onOpenItem: (path, {title, queue}) {
+          _openMediaPath(
+            path,
+            displayName: title,
+            customQueue: queue,
+            rescanFolder: queue == null,
+          );
+        },
+        onOpenSystemPicker: _openLocalFile,
+        onOpenNetworkUrl: _openNetworkUrlDialog,
+        onOpenGuide: _openUserGuideDialog,
+        onRemoveResume: (path) async {
+          await _store.removeEntry(path);
+          if (mounted) {
+            setState(() => _recentEntries = _store.getRecentEntries());
+          }
+        },
+      );
+    }
+
     return SafeArea(
       child: Stack(
         children: [
@@ -2571,7 +2720,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     ),
                     const SizedBox(height: 6),
                     const Text(
-                      'Open-Source Cross-Platform Media Player • v1.2.1',
+                      'Open-Source Cross-Platform Media Player • v1.3.0',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.white70, fontSize: 14),
                     ),
@@ -2594,7 +2743,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         OutlinedButton.icon(
                           onPressed: _openEnhancerSheet,
                           icon: const Icon(Icons.auto_awesome),
-                          label: const Text('Enhancer'),
+                          label: const Text('GPU Scaling'),
                         ),
                         OutlinedButton.icon(
                           onPressed: _openUserGuideDialog,
@@ -2678,18 +2827,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                         color: const Color.fromRGBO(255, 255, 255, 0.05),
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: Text(
-                        _isMobile
-                            ? 'Touch Controls:\n'
-                                '• Long-press = 2x Speed  |  Hold & slide right = 3x → 4x → 5x\n'
-                                '• Drag Left = Brightness  |  Drag Right = Volume (200%)\n'
-                                '• Double-tap Left / Right = Skip ±10s'
-                            : 'Quick Controls:\n'
-                                '• F / F11 = Fullscreen (with Top-Right Close X)  |  N / P = Next / Prev\n'
-                                '• Hold Spacebar / S / Click = 2x Speed  |  Hold + Right Arrow = 3x → 5x\n'
-                                '• E = Video/Audio Enhancer  |  T = Power Tools (A-B Loop, Sync, Sleep)',
-                        style:
-                            const TextStyle(color: Colors.white70, height: 1.55),
+                      child: const Text(
+                        'Quick Controls:\n'
+                        '• F / F11 = Fullscreen (with Top-Right Close X)  |  N / P = Next / Prev\n'
+                        '• Hold Spacebar / S / Click = 2x Speed  |  Hold + Right Arrow = 3x → 5x\n'
+                        '• E = GPU Scaling & Audio  |  T = Power Tools (Native Frame Step, A-B Loop, Sync)',
+                        style: TextStyle(color: Colors.white70, height: 1.55),
                       ),
                     ),
                   ],
@@ -2725,7 +2868,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
       child: Column(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          // Top Bar — Responsive across Mobile & Desktop
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: const BoxDecoration(
@@ -2779,6 +2921,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     ],
                   ),
                 ),
+                if (Platform.isAndroid)
+                  IconButton(
+                    tooltip: 'Picture-in-Picture',
+                    icon: const Icon(Icons.picture_in_picture_alt),
+                    onPressed: () => AndroidNativeBridge.enterPipMode(),
+                  ),
                 if (isCompact) ...[
                   IconButton(
                     tooltip: 'Subtitles',
@@ -2786,7 +2934,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     onPressed: _openSubtitleTracksSheet,
                   ),
                   IconButton(
-                    tooltip: 'Enhancer',
+                    tooltip: 'GPU Scaling & Audio',
                     icon: Icon(
                       Icons.auto_awesome,
                       color: _videoEnhancer != VideoEnhancerMode.eco ||
@@ -2844,12 +2992,12 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                     onPressed: _openNetworkUrlDialog,
                   ),
                   IconButton(
-                    tooltip: 'Folder Queue & Auto-Play',
+                    tooltip: 'Queue & Auto-Play',
                     icon: const Icon(Icons.playlist_play),
                     onPressed: _openPlaylistSheet,
                   ),
                   IconButton(
-                    tooltip: 'Video & Audio Enhancer (E)',
+                    tooltip: 'GPU Scaling & Audio (E)',
                     icon: Icon(
                       Icons.auto_awesome,
                       color: _videoEnhancer != VideoEnhancerMode.eco ||
@@ -2908,7 +3056,6 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
             ),
           ),
 
-          // Bottom Bar
           Container(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
             decoration: const BoxDecoration(
@@ -2944,6 +3091,7 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                                 max: maxMs,
                                 activeColor: const Color(0xFF00D4B8),
                                 onChanged: (val) {
+                                  _watchdog.notifySeekOrOpen(DateTime.now());
                                   final target =
                                       Duration(milliseconds: val.round());
                                   _positionNotifier.value = target;
@@ -2974,9 +3122,11 @@ class _PlayerHomeScreenState extends State<PlayerHomeScreen>
                           TextButton(
                             onPressed: _toggleHardwareDecode,
                             child: Text(
-                              _hwDecodeEnabled ? 'HW+' : 'SW',
-                              style: const TextStyle(
-                                color: Color(0xFF00D4B8),
+                              _activeHwdecLabel,
+                              style: TextStyle(
+                                color: _hwDecodeVerified
+                                    ? const Color(0xFF00D4B8)
+                                    : Colors.amberAccent,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),

@@ -5,7 +5,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     id("com.android.application")
     id("kotlin-android")
-    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
@@ -56,7 +55,6 @@ android {
         }
     }
 
-    // Ensures native libmpv .so files support 16 KB ELF memory page alignment
     packaging {
         jniLibs {
             useLegacyPackaging = false

@@ -33,3 +33,12 @@
 ## 5. Non-Applicable Controls (Documented)
 - **Server Auth / RBAC / SQL / Docker / OWASP ZAP DAST:** N/A — no backend server, HTTP API, or database exists.
 - **AI / LLM Guardrails:** N/A — no LLM or RAG component exists. Any future AI feature requires a threat model update prior to coding.
+## 6. v1.3.0 Additions — Credentials, Android MediaStore & Build Attestations
+- **New Critical Assets:** Stream URLs containing embedded RTSP/HTTP credentials or signed tokens (`user:pass@`, `?token=`, `?sig=`); Android `MediaStore` read access (`READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`).
+- **New Trust Boundaries:**
+  - **TB-6 (Android `ACTION_VIEW` Intents):** Untrusted `content://` or `file://` URIs launched from third-party apps (browsers, messaging apps).
+  - **TB-7 (Android MediaStore Metadata):** Untrusted video filenames containing traversal characters or malformed series patterns.
+- **Enforced Mitigations (Fail-Closed):**
+  - URLs with credentials or auth query parameters are **never** written to `resume_history.json` and are masked (`scheme://host/path`) in UI titles and Media Inspector.
+  - Android uses Play-Store-compliant scoped permissions (`READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`) instead of `MANAGE_EXTERNAL_STORAGE`; denying permission fails closed to the system SAF file picker.
+  - Release binaries are cryptographically attested via GitHub OIDC + Sigstore (`actions/attest`) binding both SLSA v1 provenance and the CycloneDX SBOM to exact binary digests.

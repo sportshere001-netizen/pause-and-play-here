@@ -114,6 +114,8 @@ class PlaybackStore {
       final raw = await file.readAsString();
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return;
+
+      bool purgedLegacySecrets = false;
       _entries.clear();
       for (final entry in decoded.entries) {
         if (_entries.length >= 120) break;
@@ -121,9 +123,16 @@ class PlaybackStore {
           final parsed =
               ResumeEntry.fromJson(entry.value as Map<String, dynamic>);
           if (parsed != null) {
+            if (SecurityValidator.containsSensitiveCredentials(parsed.path)) {
+              purgedLegacySecrets = true;
+              continue;
+            }
             _entries[entry.key] = parsed;
           }
         }
+      }
+      if (purgedLegacySecrets) {
+        await _persist();
       }
     } catch (_) {
       // Ignore corrupt cache safely without exposing internal details
@@ -148,6 +157,7 @@ class PlaybackStore {
   }
 
   Duration? getSavedPosition(String path) {
+    if (SecurityValidator.containsSensitiveCredentials(path)) return null;
     final entry = _entries[_normalizeKey(path)];
     if (entry == null) return null;
     if (entry.positionMs < 5000) return null;
@@ -165,6 +175,12 @@ class PlaybackStore {
     bool completed = false,
   }) async {
     if (path.isEmpty) return;
+
+    // Security Fix #1: Never persist RTSP/HTTP URLs with credentials or auth tokens.
+    if (SecurityValidator.containsSensitiveCredentials(path)) {
+      return;
+    }
+
     final key = _normalizeKey(path);
     final durMs = duration.inMilliseconds;
     final posMs = position.inMilliseconds;
@@ -179,7 +195,7 @@ class PlaybackStore {
 
     _entries[key] = ResumeEntry(
       path: path,
-      title: title,
+      title: SecurityValidator.redactUrlForDisplay(title),
       positionMs: posMs,
       durationMs: durMs,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
@@ -194,6 +210,7 @@ class PlaybackStore {
 
   List<ResumeEntry> getRecentEntries({int limit = 6}) {
     final list = _entries.values.where((e) {
+      if (SecurityValidator.containsSensitiveCredentials(e.path)) return false;
       final lower = e.path.toLowerCase();
       if (lower.startsWith('http://') ||
           lower.startsWith('https://') ||
@@ -209,7 +226,7 @@ class PlaybackStore {
   }
 
   /// Scans parent folder for sibling episodes/media and sorts naturally
-  /// (e.g., Ep 2 before Ep 10). Never follows symlinks to prevent traversal loops.
+  /// (e.g., Ep 2 before Ep 10). Never follows symlinks.
   static List<String> scanSiblingMedia(String filePath) {
     final lower = filePath.toLowerCase();
     if (lower.startsWith('http://') ||

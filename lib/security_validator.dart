@@ -18,7 +18,7 @@ class ValidationResult {
       ValidationResult._(isValid: false, safeError: safeError);
 }
 
-/// Fail-closed input validation and path sanitization for Pause&PlayHere.
+/// Fail-closed input validation, credential protection, and path sanitization.
 class SecurityValidator {
   static const int maxUrlLength = 2048;
   static const int maxPathLength = 4096;
@@ -39,8 +39,94 @@ class SecurityValidator {
     'fd00:ec2::254',
   };
 
+  /// Query parameter names that commonly carry bearer tokens, signatures, or passwords.
+  static const Set<String> sensitiveQueryKeys = {
+    'token',
+    'access_token',
+    'auth',
+    'auth_token',
+    'authorization',
+    'key',
+    'apikey',
+    'api_key',
+    'sig',
+    'signature',
+    'pass',
+    'password',
+    'pwd',
+    'secret',
+    'jwt',
+    'session',
+    'session_id',
+    'sid',
+    'ticket',
+    'hmac',
+    'x-amz-signature',
+    'x-amz-credential',
+    'x-amz-security-token',
+    'x-goog-signature',
+    'x-goog-credential',
+  };
+
   static final RegExp _controlChars = RegExp(r'[\x00-\x1F\x7F]');
   static final RegExp _windowsDrivePrefix = RegExp(r'^[a-zA-Z]:[\\/]');
+
+  static bool isNetworkUrl(String path) {
+    final lower = path.trim().toLowerCase();
+    return lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('rtsp://') ||
+        lower.startsWith('rtsps://');
+  }
+
+  /// Returns true if a URL embeds user:pass credentials or sensitive auth/token
+  /// query parameters. Such URLs MUST NOT be saved to disk in resume history.
+  static bool containsSensitiveCredentials(String rawUrl) {
+    if (!isNetworkUrl(rawUrl)) return false;
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null) return true; // Fail closed on unparseable network URLs
+
+    if (uri.userInfo.isNotEmpty) return true;
+
+    for (final key in uri.queryParameters.keys) {
+      final k = key.toLowerCase();
+      if (sensitiveQueryKeys.contains(k) ||
+          k.contains('token') ||
+          k.contains('pass') ||
+          k.contains('secret') ||
+          k.contains('auth') ||
+          k.contains('sig')) {
+        return true;
+      }
+    }
+
+    // Fragment tokens (e.g., #access_token=...)
+    if (uri.fragment.isNotEmpty) {
+      final frag = uri.fragment.toLowerCase();
+      if (frag.contains('token') ||
+          frag.contains('pass') ||
+          frag.contains('secret') ||
+          frag.contains('auth')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Strips userinfo, query parameters, and fragments for safe on-screen display
+  /// (top bar, HUD, Media Inspector) so credentials never leak in screenshots.
+  static String redactUrlForDisplay(String rawPath) {
+    if (!isNetworkUrl(rawPath)) return rawPath;
+    final uri = Uri.tryParse(rawPath.trim());
+    if (uri == null) return 'Network Stream';
+    final portPart = uri.hasPort ? ':${uri.port}' : '';
+    final pathPart = uri.path.isEmpty ? '' : uri.path;
+    final redactedSuffix =
+        (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment)
+            ? ' [protected]'
+            : '';
+    return '${uri.scheme}://${uri.host}$portPart$pathPart$redactedSuffix';
+  }
 
   /// Validates user-entered stream URLs against a strict allowlist.
   static ValidationResult validateStreamUrl(String rawInput) {
@@ -78,8 +164,7 @@ class SecurityValidator {
     return ValidationResult.ok(trimmed);
   }
 
-  /// Validates paths passed via CLI arguments, file picker, or OS associations.
-  /// Rejects unsafe libmpv schemes (edl://, lavfi://, lua://, file://, smb://).
+  /// Validates paths passed via CLI arguments, file picker, or OS intents.
   static ValidationResult validateLaunchMediaTarget(String rawArg) {
     final cleaned = rawArg.trim().replaceAll('"', '');
     if (cleaned.isEmpty ||
