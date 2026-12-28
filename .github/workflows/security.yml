@@ -14,7 +14,7 @@ jobs:
     name: Secret Scanning (Gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -26,13 +26,14 @@ jobs:
     name: SAST (Semgrep)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run Semgrep SAST
         run: |
-          python3 -m pip install --user semgrep
-          ~/.local/bin/semgrep scan \
+          python3 -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --quiet semgrep
+          /tmp/semgrep-venv/bin/semgrep scan \
             --config p/owasp-top-ten \
             --config p/github-actions \
             --severity ERROR \
@@ -45,11 +46,11 @@ jobs:
     name: Dependency Vulns & SBOM (Trivy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Trivy Filesystem Vulnerability & Misconfig Scan
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
@@ -58,7 +59,7 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
       - name: Generate CycloneDX SBOM
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
@@ -74,7 +75,7 @@ jobs:
     name: Static Analysis & Security Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
